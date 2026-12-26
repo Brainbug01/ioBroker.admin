@@ -1,0 +1,1 @@
+import{Fo as e,Po as t}from"./loadShare-eager-CTrZedxG.js";function n(n){return{backgroundColor:n.palette.mode===`dark`?e(n.palette.background.paper,.08):t(n.palette.background.paper,.03),border:`1px solid`,borderColor:n.palette.divider,backgroundImage:`none`}}export{n as t};

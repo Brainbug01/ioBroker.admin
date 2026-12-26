@@ -1,0 +1,2253 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.COSTLY_CHECKS = exports.DEVICE_CHECKS = exports.CERTIFICATE_WARN_DAYS = exports.BIG_VALUE = exports.UNUSED_AFTER = exports.UNCONFIRMED_AFTER = exports.WEAK_AFTER = exports.WEAK_SIGNAL = exports.SILENT_AFTER = exports.DEVICE_ROLES = exports.STATE_NO_OBJECT_OLD = exports.STATE_NO_OBJECT_AFTER = exports.LENSES = void 0;
+exports.aliasTargets = aliasTargets;
+exports.instanceOfId = instanceOfId;
+exports.checkReferences = checkReferences;
+exports.checkEmptyEnums = checkEmptyEnums;
+exports.checkUsages = checkUsages;
+exports.usedResourceStateIds = usedResourceStateIds;
+exports.checkInstances = checkInstances;
+exports.checkLeftovers = checkLeftovers;
+exports.checkInstalledAdapters = checkInstalledAdapters;
+exports.checkStructure = checkStructure;
+exports.stateWithoutObjectIds = stateWithoutObjectIds;
+exports.isLegacyInstanceState = isLegacyInstanceState;
+exports.checkStatesWithoutObject = checkStatesWithoutObject;
+exports.checkHosts = checkHosts;
+exports.deviceRole = deviceRole;
+exports.deviceAbove = deviceAbove;
+exports.deviceInstance = deviceInstance;
+exports.signalStates = signalStates;
+exports.weakSignal = weakSignal;
+exports.weakSignals = weakSignals;
+exports.deviceStateIds = deviceStateIds;
+exports.checkDevices = checkDevices;
+exports.backupStateIds = backupStateIds;
+exports.checkBackup = checkBackup;
+exports.userStateIds = userStateIds;
+exports.checkUserStates = checkUserStates;
+exports.certificateEnd = certificateEnd;
+exports.checkCertificates = checkCertificates;
+exports.checkDatabases = checkDatabases;
+exports.checkDefaultPassword = checkDefaultPassword;
+exports.auditObjects = auditObjects;
+exports.objectIcon = objectIcon;
+exports.runAudit = runAudit;
+exports.score = score;
+/**
+ * The deep check of the system health: what the objects, the usages and a few states tell about the system.
+ * Everything here is a pure function of what was read, so it can be tested without a database; `runAudit` reads it
+ * through an `AuditSource`. The repairs that the user allows are done by the GUI, with the rights of the user.
+ */
+const node_crypto_1 = require("node:crypto");
+exports.LENSES = ['running', 'config', 'devices', 'security', 'recovery', 'tidy'];
+/** The source of the aliases and enums in the usages: they are checked here directly */
+const SYSTEM_SOURCE = 'system';
+/** Characters that js-controller does not accept in IDs */
+const FORBIDDEN_CHARS = /[^._\-/ :!#$%&()+=@^{}|~\p{Ll}\p{Lu}\p{Nd}]/u;
+/** Namespaces `<name>.<number>` that belong to no instance */
+const NOT_INSTANCES = ['alias', '0_userdata', 'system', 'enum', 'script', '_design'];
+/** The first part of an ID that may be the name of an adapter */
+const ADAPTER_NAME = /^[a-z0-9][a-z0-9_-]*$/;
+/**
+ * Adapters whose data points may have data points below them: they mirror MQTT topics, and `a/b` and `a/b/c` may
+ * both carry a value
+ */
+const STATE_CHILDREN_ALLOWED = ['mqtt', 'mqtt-client'];
+/**
+ * Namespaces `<name>.<number>` that are no instance of their own, with the adapter whose objects they keep: the adapter
+ * scenes keeps the scenes in `scene.0`, whatever instance runs them
+ */
+const OWNED_NAMESPACES = { scene: 'scenes' };
+/** Shows the object in the tree of the object browser, where the user sees it with its states (not as JSON) */
+const objectLink = (id) => `#tab-objects/select/${encodeURIComponent(id)}`;
+const instanceLink = (id) => `#tab-instances/instance/${id}`;
+/** The states an alias points to: its ID, or its IDs to read and to write */
+function aliasTargets(obj) {
+    const alias = obj.common?.alias;
+    const id = alias?.id;
+    if (!id) {
+        return [];
+    }
+    if (typeof id === 'string') {
+        return [id];
+    }
+    return [id.read, id.write].filter((target, i, list) => !!target && list.indexOf(target) === i);
+}
+function instanceOfId(id) {
+    const match = id.match(/^([^.]+)\.(\d+)(\.|$)/);
+    return match && !NOT_INSTANCES.includes(match[1]) ? `${match[1]}.${match[2]}` : null;
+}
+/** The IDs of the objects in the configuration: aliases, enums, scenes and what refers to missing objects */
+function checkReferences(objects) {
+    const findings = [];
+    for (const [id, obj] of Object.entries(objects)) {
+        if (!obj) {
+            continue;
+        }
+        if (id.startsWith('alias.') && obj.type === 'state') {
+            const targets = aliasTargets(obj);
+            if (!targets.length) {
+                findings.push({
+                    id: `aliasNoTarget/${id}`,
+                    check: 'aliasNoTarget',
+                    lens: 'config',
+                    severity: 'warning',
+                    subject: id,
+                    link: objectLink(id),
+                });
+            }
+            else {
+                const missing = targets.filter(target => !objects[target]);
+                if (missing.length) {
+                    findings.push({
+                        id: `aliasMissingTarget/${id}`,
+                        check: 'aliasMissingTarget',
+                        lens: 'config',
+                        severity: 'error',
+                        subject: id,
+                        ids: missing,
+                        link: objectLink(id),
+                    });
+                }
+            }
+        }
+        else if (obj.type === 'enum') {
+            const members = obj.common?.members || [];
+            const missing = members.filter(member => !objects[member]);
+            if (missing.length) {
+                findings.push({
+                    id: `enumMissingMember/${id}`,
+                    check: 'enumMissingMember',
+                    lens: 'tidy',
+                    severity: 'warning',
+                    subject: id,
+                    ids: missing,
+                    link: '#tab-enums',
+                    fix: { type: 'enumMembers', id, remove: missing },
+                });
+            }
+        }
+        else if (obj.type === 'state' &&
+            typeof obj.common?.engine === 'string' &&
+            obj.common.engine.startsWith('system.adapter.scenes.')) {
+            const native = obj.native;
+            const missing = (native?.members || [])
+                .map(member => member?.id)
+                .filter((member) => !!member && !objects[member]);
+            const triggers = [native?.onTrue?.trigger?.id, native?.onFalse?.trigger?.id].filter((trigger) => !!trigger && !objects[trigger]);
+            if (missing.length || triggers.length) {
+                findings.push({
+                    id: `sceneMissingMember/${id}`,
+                    check: 'sceneMissingMember',
+                    lens: 'config',
+                    severity: 'warning',
+                    subject: id,
+                    ids: [...new Set([...missing, ...triggers])],
+                    link: objectLink(id),
+                    // a missing trigger is not removed: the scene would not know when to run
+                    fix: missing.length && !triggers.length ? { type: 'sceneMembers', id, remove: missing } : undefined,
+                });
+            }
+        }
+    }
+    return findings;
+}
+/** Empty rooms and functions: nothing refers to them */
+function checkEmptyEnums(objects) {
+    const ids = Object.keys(objects).filter(id => objects[id]?.type === 'enum');
+    return ids
+        .filter(id => {
+        const parts = id.split('.');
+        // only the rooms and functions themselves, not enum.rooms or the categories of other adapters
+        if (parts.length !== 3 || (parts[1] !== 'rooms' && parts[1] !== 'functions')) {
+            return false;
+        }
+        const members = objects[id]?.common?.members;
+        return !members?.length && !ids.some(other => other.startsWith(`${id}.`));
+    })
+        .map(id => ({
+        id: `enumEmpty/${id}`,
+        check: 'enumEmpty',
+        lens: 'tidy',
+        severity: 'info',
+        subject: id,
+        link: '#tab-enums',
+        fix: { type: 'delete', ids: [id] },
+    }));
+}
+/** IDs that the scripts, views, ... use, but that do not exist */
+function checkUsages(objects, usages) {
+    const byPlace = new Map();
+    for (const [source, data] of Object.entries(usages?.sources || {})) {
+        if (source === SYSTEM_SOURCE) {
+            continue;
+        }
+        for (const usage of data.usages) {
+            // a disabled script may create its states when it runs; a pattern stands for many IDs
+            if (usage.pattern || usage.active === false || usage.runtime || objects[usage.id]) {
+                continue;
+            }
+            // one finding per script or view: the place of a usage ends with its lines
+            const place = usage.objectId || usage.where.slice(0, 2).join(' › ');
+            const key = `${source}/${place}`;
+            let finding = byPlace.get(key);
+            if (!finding) {
+                finding = {
+                    id: `missingUsage/${key}`,
+                    check: 'missingUsage',
+                    lens: 'config',
+                    severity: 'warning',
+                    subject: usage.objectId?.startsWith('script.js.') ? usage.objectId.slice(10) : place,
+                    value: source,
+                    ids: [],
+                    link: usage.link || (usage.objectId ? objectLink(usage.objectId) : undefined),
+                };
+                byPlace.set(key, finding);
+            }
+            if (!finding.ids.includes(usage.id)) {
+                finding.ids.push(usage.id);
+            }
+        }
+    }
+    return [...byPlace.values()];
+}
+/** The kinds of ports in the registry of a host (js-controller 8, `system.host.<name>.usedResources.<type>`) */
+const PORT_TYPES = ['tcpPort', 'udpPort'];
+/** Addresses a socket binds to when it wants every address of the host */
+const WILDCARD_BIND_ADDRESSES = new Set(['0.0.0.0', '::', '*', '']);
+/**
+ * The ports of the registry of every host that has one, by host and type. js-controller 7 keeps no registry: its
+ * hosts are missing. Entries without the shape js-controller writes are left out.
+ *
+ * @param objects all objects, for the hosts
+ * @param states the registry states, see {@link usedResourceStateIds}
+ */
+function readPortRegistry(objects, states) {
+    const registry = new Map();
+    for (const host of Object.keys(objects).filter(id => objects[id]?.type === 'host')) {
+        for (const type of PORT_TYPES) {
+            const val = states[`${host}.usedResources.${type}`]?.val;
+            if (typeof val !== 'string') {
+                continue;
+            }
+            let list;
+            try {
+                list = JSON.parse(val || '[]');
+            }
+            catch {
+                continue;
+            }
+            const entries = (Array.isArray(list) ? list : []).filter((entry) => typeof entry?.instance === 'string' &&
+                typeof entry.data === 'object' &&
+                entry.data !== null);
+            registry.set(host, { ...registry.get(host), [type]: entries });
+        }
+    }
+    return registry;
+}
+/** Whether two ports are one socket: by port, bind address and family, as js-controller (`usedResourcesOverlap`) */
+function portsOverlap(a, b) {
+    if (a.port !== b.port) {
+        return false;
+    }
+    if (a.family !== undefined && b.family !== undefined && a.family !== b.family) {
+        return false;
+    }
+    if (a.bind === undefined || b.bind === undefined) {
+        return true;
+    }
+    const bindA = String(a.bind).trim();
+    const bindB = String(b.bind).trim();
+    return WILDCARD_BIND_ADDRESSES.has(bindA) || WILDCARD_BIND_ADDRESSES.has(bindB) || bindA === bindB;
+}
+/**
+ * The IDs of the states with the registry of the ports of all hosts. Read by ID: their objects may be missing, as
+ * js-controller deletes every object below its host that is none of its own when it starts.
+ *
+ * @param objects all objects, for the hosts
+ */
+function usedResourceStateIds(objects) {
+    return Object.keys(objects)
+        .filter(id => objects[id]?.type === 'host')
+        .flatMap(host => PORT_TYPES.map(type => `${host}.usedResources.${type}`));
+}
+/**
+ * Instances, hosts and scripts that refer to each other: adapters and hosts that do not exist, logs at debug, servers
+ * on one port, admin or web without a password and scripts without an engine.
+ *
+ * Servers on one port come from the registry of the host when it has one (js-controller 8). Then the ports of the
+ * instances that are enabled count, also when the instance does not run at the moment: it will try to. Without the
+ * registry, servers are the instances with `native.bind` and `native.port`, but not those whose adapter tells
+ * itself what it uses (`common.declareUsedResources`): their `native.port` may be the port of a device.
+ *
+ * @param objects all objects
+ * @param states the registry states of the hosts, see {@link usedResourceStateIds}
+ */
+function checkInstances(objects, states = {}) {
+    const findings = [];
+    const hosts = Object.keys(objects).filter(id => objects[id]?.type === 'host');
+    const instances = new Set();
+    /** The instances that want one port, by `<host>:<port>` and `<host>:<port>/udp` */
+    const ports = new Map();
+    const registry = readPortRegistry(objects, states);
+    for (const [id, obj] of Object.entries(objects)) {
+        if (obj?.type !== 'instance') {
+            continue;
+        }
+        const common = obj.common;
+        const instance = id.replace(/^system\.adapter\./, '');
+        instances.add(instance);
+        if (!objects[id.replace(/\.\d+$/, '')]) {
+            findings.push({
+                id: `instanceNoAdapter/${instance}`,
+                check: 'instanceNoAdapter',
+                lens: 'config',
+                severity: common.enabled ? 'error' : 'warning',
+                subject: instance,
+                link: instanceLink(instance),
+            });
+        }
+        if (common.host && !objects[`system.host.${common.host}`]) {
+            findings.push({
+                id: `instanceUnknownHost/${instance}/${common.host}`,
+                check: 'instanceUnknownHost',
+                lens: 'config',
+                severity: common.enabled ? 'error' : 'warning',
+                subject: instance,
+                value: common.host,
+                link: instanceLink(instance),
+                // with one host there is only one place where the instance can run
+                fix: hosts.length === 1
+                    ? {
+                        type: 'extend',
+                        id,
+                        patch: { common: { host: hosts[0].replace(/^system\.host\./, '') } },
+                    }
+                    : undefined,
+            });
+        }
+        if (!common.enabled) {
+            continue;
+        }
+        if (common.loglevel === 'debug' || common.loglevel === 'silly') {
+            findings.push({
+                id: `debugLog/${instance}`,
+                check: 'debugLog',
+                lens: 'running',
+                severity: 'info',
+                subject: instance,
+                value: common.loglevel,
+                link: instanceLink(instance),
+                fix: { type: 'extend', id, patch: { common: { loglevel: 'info' } } },
+            });
+        }
+        const native = obj.native;
+        // only servers have `bind`: other adapters keep the port of their device in `port`
+        const extension = !!common.webExtension && !!obj.native.webInstance;
+        if (typeof native?.bind === 'string' && Number(native.port) > 0 && !extension) {
+            const declared = typeof common.declareUsedResources === 'boolean';
+            if (!registry.has(`system.host.${common.host}`) && !declared) {
+                const key = `${common.host}:${Number(native.port)}`;
+                ports.set(key, [...(ports.get(key) || []), instance]);
+            }
+            const local = isLoopback(native.bind);
+            if ((common.name === 'admin' || common.name === 'web') && native.auth === false && !local) {
+                findings.push({
+                    id: `noAuth/${instance}`,
+                    check: 'noAuth',
+                    lens: 'security',
+                    severity: common.name === 'admin' ? 'warning' : 'info',
+                    subject: instance,
+                    value: String(native.port),
+                    link: `#tab-instances/config/system.adapter.${instance}`,
+                });
+            }
+            const server = obj.native;
+            // only a server that can do HTTPS (`secure`), so that it can be switched on in its settings
+            if (server.auth === true && 'secure' in server && !server.secure && !local) {
+                findings.push({
+                    id: `noHttps/${instance}`,
+                    check: 'noHttps',
+                    lens: 'security',
+                    // reachable from the internet, the password is in danger, not only in the own network
+                    severity: publicUrl(objects, instance, server.publicUrl) ? 'warning' : 'info',
+                    subject: instance,
+                    value: String(native.port),
+                    link: `#tab-instances/config/system.adapter.${instance}`,
+                });
+            }
+        }
+    }
+    // the registry: ports of two enabled instances that are one socket. One instance may register a port twice, e.g.
+    // on `0.0.0.0` and on `::`
+    const enabled = (instance) => !!objects[`system.adapter.${instance}`]?.common?.enabled;
+    for (const [host, types] of registry) {
+        const name = host.replace(/^system\.host\./, '');
+        for (const [type, list] of Object.entries(types)) {
+            const entries = list.filter(entry => enabled(entry.instance));
+            for (const entry of entries) {
+                if (entries.some(other => other.instance !== entry.instance && portsOverlap(entry.data, other.data))) {
+                    const key = `${name}:${String(entry.data.port)}${type === 'udpPort' ? '/udp' : ''}`;
+                    const known = ports.get(key) || [];
+                    if (!known.includes(entry.instance)) {
+                        ports.set(key, [...known, entry.instance].sort());
+                    }
+                }
+            }
+        }
+    }
+    for (const [key, list] of ports) {
+        if (list.length > 1) {
+            findings.push({
+                id: `portConflict/${key}/${list.join(',')}`,
+                check: 'portConflict',
+                lens: 'config',
+                severity: 'error',
+                subject: list.join(', '),
+                value: key
+                    .split(':')
+                    .pop()
+                    .replace(/\/udp$/, ' (UDP)'),
+                link: instanceLink(list[0]),
+            });
+        }
+    }
+    const engines = [...instances].filter(instance => instance.startsWith('javascript.'));
+    for (const [id, obj] of Object.entries(objects)) {
+        if (obj?.type !== 'script' || !obj.common?.enabled) {
+            continue;
+        }
+        const engine = String(obj.common.engine || '').replace(/^system\.adapter\./, '');
+        if (engine && !instances.has(engine)) {
+            findings.push({
+                id: `scriptUnknownEngine/${id}/${engine}`,
+                check: 'scriptUnknownEngine',
+                lens: 'config',
+                severity: 'error',
+                subject: id.replace(/^script\.js\./, ''),
+                value: engine,
+                link: `#tab-javascript/script/${encodeURIComponent(id)}`,
+                fix: engines.length === 1
+                    ? { type: 'extend', id, patch: { common: { engine: `system.adapter.${engines[0]}` } } }
+                    : undefined,
+            });
+        }
+    }
+    return findings;
+}
+/**
+ * The namespaces `<name>.<number>` without an instance of their own that existing instances use: of an adapter in
+ * {@link OWNED_NAMESPACES} that has an instance, and those with an object that an existing instance runs
+ * (`common.engine`, as a scene)
+ */
+function usedNamespaces(objects) {
+    const adapters = new Set();
+    for (const obj of Object.values(objects)) {
+        if (obj?.type === 'instance' && obj.common?.name) {
+            adapters.add(obj.common.name);
+        }
+    }
+    const used = new Set();
+    for (const [id, obj] of Object.entries(objects)) {
+        const instance = instanceOfId(id);
+        if (!instance || used.has(instance) || objects[`system.adapter.${instance}`]) {
+            continue;
+        }
+        const owner = OWNED_NAMESPACES[instance.split('.')[0]];
+        const engine = obj?.common?.engine;
+        if ((owner && adapters.has(owner)) ||
+            (typeof engine === 'string' && engine.startsWith('system.adapter.') && objects[engine]?.type === 'instance')) {
+            used.add(instance);
+        }
+    }
+    return used;
+}
+/** Objects and settings that were left behind by deleted instances */
+function checkLeftovers(objects) {
+    const findings = [];
+    const orphans = new Map();
+    const customs = new Map();
+    /** Objects outside of an instance, e.g. `hue.admin`, of adapters that are not installed */
+    const strays = new Map();
+    const invalid = [];
+    // e.g. the scenes in `scene.0`: their instance is `scenes.0`
+    const used = usedNamespaces(objects);
+    for (const [id, obj] of Object.entries(objects)) {
+        if (!obj) {
+            continue;
+        }
+        const instance = instanceOfId(id);
+        if (instance) {
+            if (!objects[`system.adapter.${instance}`] && !used.has(instance)) {
+                orphans.set(instance, [...(orphans.get(instance) || []), id]);
+            }
+        }
+        else {
+            const namespace = id.split('.')[0];
+            if (ADAPTER_NAME.test(namespace) &&
+                !NOT_INSTANCES.includes(namespace) &&
+                !objects[`system.adapter.${namespace}`]) {
+                strays.set(namespace, [...(strays.get(namespace) || []), id]);
+            }
+        }
+        const custom = obj.common?.custom;
+        if (custom && typeof custom === 'object') {
+            for (const key of Object.keys(custom)) {
+                if (custom[key] && /^[^.]+\.\d+$/.test(key) && !objects[`system.adapter.${key}`]) {
+                    customs.set(key, [...(customs.get(key) || []), id]);
+                }
+            }
+        }
+        if (FORBIDDEN_CHARS.test(id)) {
+            invalid.push(id);
+        }
+    }
+    for (const [instance, ids] of orphans) {
+        // the topmost objects: their children are deleted with them
+        const roots = ids.filter(id => {
+            const parts = id.split('.');
+            return !parts.slice(2, -1).some((_, i) => objects[parts.slice(0, i + 3).join('.')]);
+        });
+        findings.push({
+            id: `orphanObjects/${instance}`,
+            check: 'orphanObjects',
+            lens: 'tidy',
+            severity: 'warning',
+            subject: instance,
+            value: String(ids.length),
+            ids: ids.sort(),
+            link: objectLink(instance),
+            fix: { type: 'delete', ids: objects[instance] ? [instance] : roots },
+        });
+    }
+    for (const [instance, ids] of customs) {
+        findings.push({
+            id: `customMissingInstance/${instance}`,
+            check: 'customMissingInstance',
+            lens: 'tidy',
+            severity: 'warning',
+            subject: instance,
+            value: String(ids.length),
+            ids: ids.sort(),
+            fix: { type: 'customs', instance, ids },
+        });
+    }
+    // no repair: they may be the folders of files (`meta`), which would stay behind without their object
+    for (const [namespace, ids] of strays) {
+        findings.push({
+            id: `namespaceNoAdapter/${namespace}`,
+            check: 'namespaceNoAdapter',
+            lens: 'tidy',
+            severity: 'info',
+            subject: namespace,
+            value: String(ids.length),
+            ids: ids.sort(),
+            link: objectLink(objects[namespace] ? namespace : ids[0]),
+        });
+    }
+    if (invalid.length) {
+        findings.push({
+            id: 'invalidIds',
+            check: 'invalidIds',
+            lens: 'config',
+            severity: 'info',
+            subject: String(invalid.length),
+            ids: invalid.sort(),
+        });
+    }
+    return findings;
+}
+/** A Python adapter cannot be loaded into the Node.js process of a web server, so it is never a web extension there */
+const isPythonAdapter = (common) => typeof common.platform === 'string' && common.platform.toLowerCase() === 'python';
+/**
+ * The adapters that a web server of the host loads as web extension of an instance on another host: the host needs
+ * their package without an instance of its own. The same conditions under which js-controller (from 8.0 on) puts the
+ * package there and the web adapter loads the extension.
+ *
+ * @param instances the instance objects
+ * @param host the name of the host, without `system.host.`
+ */
+function webExtensionsOfHost(instances, host) {
+    const needed = new Set();
+    const webServers = instances.filter(web => web.common.webExtendable && web.common.enabled && web.common.host === host);
+    if (!webServers.length) {
+        return needed;
+    }
+    for (const instance of instances) {
+        const { common } = instance;
+        const native = instance.native;
+        if (!common.webExtension || !common.host || common.host === host || isPythonAdapter(common)) {
+            continue;
+        }
+        const loaded = webServers.some(web => (common.enabled || web.native?.startDisabledExtensions) &&
+            (native?.webInstance === '*' || `system.adapter.${native?.webInstance}` === web._id));
+        if (loaded) {
+            needed.add(instance._id.replace(/^system\.adapter\./, '').replace(/\.\d+$/, ''));
+        }
+    }
+    return needed;
+}
+/**
+ * The adapters that are installed on a host, but have no instance there: they take disk space and are updated for
+ * nothing. Mio uninstalls them on that host only (`iobroker del <adapter>` deletes on its own host). Left out:
+ * - the hosts that did not answer: nothing is known about them,
+ * - an adapter with an instance that belongs to no host yet: the first host that sees it takes it,
+ * - an adapter that a web server of the host loads as web extension of an instance on another host,
+ * - js-controller and the adapters that `iobroker del` does not uninstall (`common.nondeletable`),
+ * - the adapters that only bring files (`common.onlyWWW`), e.g. icon sets and widget sets (#3837): vis uses the
+ *   widgets of every installed package, and the views link the pictures of an icon set without an instance.
+ *
+ * @param objects all objects
+ * @param installed the adapters installed on each running host
+ */
+function checkInstalledAdapters(objects, installed) {
+    const findings = [];
+    const instances = Object.values(objects).filter((obj) => obj?.type === 'instance');
+    const adapterOf = (instance) => instance._id.replace(/^system\.adapter\./, '').replace(/\.\d+$/, '');
+    const unassigned = new Set(instances.filter(instance => !instance.common.host).map(adapterOf));
+    for (const [hostId, adapters] of Object.entries(installed)) {
+        if (!adapters) {
+            continue;
+        }
+        const host = hostId.replace(/^system\.host\./, '');
+        const here = new Set(instances.filter(instance => instance.common.host === host).map(adapterOf));
+        const extensions = webExtensionsOfHost(instances, host);
+        for (const adapter of adapters) {
+            const common = objects[`system.adapter.${adapter}`]?.common;
+            if (adapter === 'js-controller' ||
+                common?.nondeletable ||
+                common?.onlyWWW ||
+                here.has(adapter) ||
+                unassigned.has(adapter) ||
+                extensions.has(adapter)) {
+                continue;
+            }
+            findings.push({
+                id: `adapterNoInstance/${host}/${adapter}`,
+                check: 'adapterNoInstance',
+                lens: 'tidy',
+                severity: 'info',
+                subject: adapter,
+                value: host,
+                link: '#tab-adapters',
+                fix: { type: 'uninstall', host, adapter },
+            });
+        }
+    }
+    return findings;
+}
+/**
+ * The structure of the objects (#3821): a data point with objects below it, which js-controller does not expect, and
+ * the folders, channels or devices that are missing above the objects of an instance or of `0_userdata.0`. Both are
+ * faults of the adapter or user that made the objects, so they are only notes. The alias tree is not checked: its
+ * objects only point to others, and folders above them are often left out.
+ */
+function checkStructure(objects) {
+    /** The data points with objects below them, by namespace (instance, `0_userdata.0`, ...) */
+    const withChildren = new Map();
+    /** The missing objects above the objects of an instance or of `0_userdata.0`, by namespace */
+    const missing = new Map();
+    const add = (map, key, id) => {
+        let ids = map.get(key);
+        if (!ids) {
+            ids = new Set();
+            map.set(key, ids);
+        }
+        ids.add(id);
+    };
+    for (const [id, obj] of Object.entries(objects)) {
+        // the alias tree is special: its objects only point to others
+        if (!obj || id.startsWith('_design/') || id.startsWith('alias.')) {
+            continue;
+        }
+        const instance = instanceOfId(id);
+        // the objects of a deleted instance are reported as such
+        if (instance && !objects[`system.adapter.${instance}`]) {
+            continue;
+        }
+        // the users own objects are checked like those of an instance; system, enum and script belong to js-controller
+        const owner = instance || (id.startsWith('0_userdata.0.') ? '0_userdata.0' : null);
+        // up to the next object that exists: what is above it is checked with that one
+        for (let end = id.lastIndexOf('.'); end > 0; end = id.lastIndexOf('.', end - 1)) {
+            const parentId = id.slice(0, end);
+            const parent = objects[parentId];
+            if (parent) {
+                if (parent.type === 'state') {
+                    const namespace = instance || parentId.split('.').slice(0, 2).join('.');
+                    if (!STATE_CHILDREN_ALLOWED.includes(namespace.split('.')[0])) {
+                        add(withChildren, namespace, parentId);
+                    }
+                }
+                break;
+            }
+            // the namespaces `hue.0` and `0_userdata.0` themselves need no object
+            if (owner && parentId.length > owner.length) {
+                add(missing, owner, parentId);
+            }
+        }
+    }
+    const findings = [];
+    for (const [namespace, states] of withChildren) {
+        const ids = [...states].sort();
+        findings.push({
+            id: `stateWithChildren/${namespace}`,
+            check: 'stateWithChildren',
+            lens: 'config',
+            severity: 'info',
+            subject: namespace,
+            value: String(ids.length),
+            ids,
+            link: objectLink(ids[0]),
+        });
+    }
+    for (const [namespace, parents] of missing) {
+        const ids = [...parents].sort();
+        findings.push({
+            id: `missingParents/${namespace}`,
+            check: 'missingParents',
+            lens: 'tidy',
+            severity: 'info',
+            subject: namespace,
+            value: String(ids.length),
+            ids,
+            link: objectLink(namespace),
+        });
+    }
+    return findings;
+}
+/** `system.adapter.<adapter>.upload` has no object on purpose: js-controller shows there how far an upload is */
+const UPLOAD_STATE = /^system\.adapter\.[^.]+\.upload$/;
+/** A state without an object is reported only when it was not written for this long: an adapter may write it first */
+exports.STATE_NO_OBJECT_AFTER = 60 * 60_000;
+/** A state without an object of an existing instance is deleted only when nobody wrote it for this long */
+exports.STATE_NO_OBJECT_OLD = 30 * 86_400_000;
+/** The states without an object, whose `ts` and `from` are read for {@link checkStatesWithoutObject} */
+function stateWithoutObjectIds(objects, stateIds) {
+    return stateIds.filter(id => !objects[id] && !UPLOAD_STATE.test(id));
+}
+/**
+ * Where a state without an object belongs: `<adapter>.<n>`, also for `system.adapter.<adapter>.<n>.*`, with the
+ * instance if it is one; else `system.host.<name>` or the first part of the ID
+ */
+function stateNamespace(id) {
+    const own = id.match(/^system\.adapter\.([^.]+\.\d+)(\.|$)/);
+    if (own) {
+        return { namespace: own[1], instance: own[1] };
+    }
+    const numbered = id.match(/^([^.]+\.\d+)(\.|$)/);
+    if (numbered) {
+        return { namespace: numbered[1], instance: instanceOfId(id) };
+    }
+    const parts = id.split('.');
+    return { namespace: parts.slice(0, id.startsWith('system.host.') ? 3 : 1).join('.'), instance: null };
+}
+/**
+ * The old value that js-controller before 7.2.3 wrote on the instance itself (`hue.0`) instead of on
+ * `hue.0.info.connection` when the instance stopped (js-controller#3472): `false`, confirmed, from the host. Nothing
+ * reads it, and a newer js-controller does not write it again (#3860)
+ *
+ * @param objects all objects
+ * @param id the ID of a state without an object
+ * @param state its value
+ */
+function isLegacyInstanceState(objects, id, state) {
+    return (/^[^.]+\.\d+$/.test(id) &&
+        instanceOfId(id) === id &&
+        !!objects[`system.adapter.${id}`] &&
+        !objects[id] &&
+        !!state?.ts &&
+        state.val === false &&
+        state.ack === true &&
+        typeof state.from === 'string' &&
+        state.from.startsWith('system.host.'));
+}
+/**
+ * States without an object (#3824): the object browser does not show them, so nobody notices them. One note per
+ * namespace, with the instance that wrote the newest of them. Left out are the states written in the last hour (an
+ * adapter may write a state before it creates the object) and `system.adapter.<adapter>.upload`. All states of a
+ * deleted instance are deleted. Of the others only those that nobody wrote for {@link STATE_NO_OBJECT_OLD}: a newer one
+ * would come back while a script or view still writes it. Those of the system (`system.*`) and those that a script or
+ * the settings of an instance name are never deleted then.
+ *
+ * The value is `count|deleted|from`; for an existing instance also why some are not deleted: `count||from|reasons`,
+ * the reasons with commas: `recent`, `root` (the instance itself), `system`, `used`.
+ *
+ * An old value of js-controller on an instance itself ({@link isLegacyInstanceState}) is a note of its own per
+ * instance, `legacyInstanceState`, with its `from` as value: it is deleted when nobody wrote it since the check.
+ *
+ * @param objects all objects
+ * @param stateIds the states without an object, see {@link stateWithoutObjectIds}
+ * @param states these states, for `ts` and `from`
+ * @param now the clock
+ * @param usages what the instances tell that they use, if it was read
+ */
+function checkStatesWithoutObject(objects, stateIds, states, now, usages = null) {
+    const used = usedNamespaces(objects);
+    const before = now - exports.STATE_NO_OBJECT_OLD;
+    let isUsed;
+    const groups = new Map();
+    const legacy = [];
+    for (const id of stateWithoutObjectIds(objects, stateIds)) {
+        const state = states[id];
+        // deleted meanwhile, or written just before its object
+        if (!state || (state.ts && now - state.ts < exports.STATE_NO_OBJECT_AFTER)) {
+            continue;
+        }
+        if (isLegacyInstanceState(objects, id, state)) {
+            legacy.push({ id, ts: state.ts, from: state.from });
+            continue;
+        }
+        const { namespace, instance } = stateNamespace(id);
+        let group = groups.get(namespace);
+        if (!group) {
+            group = { instance, ids: [], ts: -1, from: '' };
+            groups.set(namespace, group);
+        }
+        group.ids.push(id);
+        if ((state.ts || 0) > group.ts) {
+            group.ts = state.ts || 0;
+            group.from = (state.from || '').replace(/^system\.(adapter|user)\./, '');
+        }
+    }
+    const findings = [...groups].map(([namespace, group]) => {
+        const instance = group.instance;
+        const deleted = !!instance && !objects[`system.adapter.${instance}`] && !used.has(instance);
+        const ids = group.ids.sort();
+        const finding = {
+            id: `stateNoObject/${namespace}`,
+            check: 'stateNoObject',
+            lens: 'tidy',
+            severity: 'info',
+            subject: namespace,
+            value: `${ids.length}|deleted|${group.from}`,
+            ids,
+        };
+        if (deleted) {
+            finding.fix = { type: 'deleteStates', instance, ids };
+            return finding;
+        }
+        const kept = new Set();
+        const old = ids.filter(id => {
+            const ts = states[id]?.ts;
+            // without a time it cannot be told how old it is
+            if (!ts || ts >= before) {
+                kept.add('recent');
+                return false;
+            }
+            if (id.startsWith('system.')) {
+                kept.add('system');
+                return false;
+            }
+            // a value on the instance itself is deleted only as the old one of js-controller: else its cause is unknown
+            if (id === instance) {
+                kept.add('root');
+                return false;
+            }
+            isUsed ||= usageTest(objects, exactUsages(usages));
+            if (isUsed(id)) {
+                kept.add('used');
+                return false;
+            }
+            return true;
+        });
+        finding.value = `${ids.length}||${group.from}|${[...kept].sort().join(',')}`;
+        if (old.length) {
+            finding.fix = { type: 'deleteStates', instance: namespace, ids: old, before };
+        }
+        return finding;
+    });
+    // one per instance: an exception or "don't report again" for one of them does not hide the others
+    for (const { id, ts, from } of legacy.sort((a, b) => a.id.localeCompare(b.id))) {
+        findings.push({
+            id: `legacyInstanceState/${id}`,
+            check: 'legacyInstanceState',
+            lens: 'tidy',
+            severity: 'info',
+            subject: id,
+            value: from,
+            ids: [id],
+            // a value written since the check is no old one any more
+            fix: { type: 'deleteStates', instance: id, ids: [id], before: ts + 1, legacy: true },
+        });
+    }
+    return findings;
+}
+/**
+ * The node.js version of the hosts: an even major version gets security updates until the end of April three years
+ * after its release (20 until 2026), an odd one until the end of June of the next year (23 until 2025).
+ */
+function checkHosts(objects, now) {
+    const findings = [];
+    for (const [host, obj] of Object.entries(objects)) {
+        if (obj?.type !== 'host') {
+            continue;
+        }
+        const versions = obj.native?.process?.versions;
+        const major = parseInt(String(versions?.node || '').replace(/^v/, ''), 10);
+        if (!major) {
+            continue;
+        }
+        const endOfLife = major % 2 ? Date.UTC(2013 + (major + 1) / 2, 6, 1) : Date.UTC(2016 + major / 2, 4, 1);
+        if (endOfLife <= now) {
+            findings.push({
+                id: `nodeOld/${host}/${major}`,
+                check: 'nodeOld',
+                lens: 'security',
+                severity: 'warning',
+                subject: host.replace(/^system\.host\./, ''),
+                value: versions.node,
+                link: '#tab-hosts',
+            });
+        }
+    }
+    return findings;
+}
+/** Roles of the states read for the device checks */
+exports.DEVICE_ROLES = [
+    'indicator.lowbat',
+    'indicator.maintenance.lowbat',
+    'value.battery',
+    'indicator.unreach',
+    'indicator.maintenance.unreach',
+    'indicator.reachable',
+];
+/** The reachability that the adapter keeps itself: it tells nothing of whether the device answers */
+const REACH_ROLES = ['indicator.reachable', 'indicator.unreach', 'indicator.maintenance.unreach'];
+/** Names of battery levels and of low battery flags, for adapters that give such states only the role `value` */
+const BATTERY_NAMES = /^(batter(y|ie)(_?(level|percent(age)?|pct))?|batt?)$/i;
+const LOW_BATTERY_NAMES = /^(low_?bat(tery)?|battery_?low)$/i;
+const lastPart = (id) => id.slice(id.lastIndexOf('.') + 1);
+/**
+ * A reachability that stays set until it is acknowledged, e.g. `STICKY_UNREACH` of hm-rpc: it tells only that the
+ * device was not reachable at some time. Whether it is reachable now is in `UNREACH`, which has the same role
+ */
+const STICKY_REACH_NAMES = /^sticky_?unreach$/i;
+/** `<adapter>.<n>.info.connection` is always the connection of the instance itself, whatever its role */
+const CONNECTION_STATE = /^[^.]+\.\d+\.info\.connection$/;
+/** The states of an instance about itself, e.g. the clients of an MQTT broker */
+const INFO_STATE = /^[^.]+\.\d+\.info\./;
+/**
+ * The role of a state for the device checks. Flags count by their role, or by their name if they are booleans. A
+ * battery level counts only by its name, whatever its role: `value.battery` is also used for the state of charge of
+ * house batteries and for their settings, e.g. a target of 0 %. Without the role it must be in percent (or go up to
+ * 100), so that a voltage is not taken for an empty battery. The connection of an instance is no device: the runtime
+ * check reports it as the instance without a connection.
+ */
+function deviceRole(id, common) {
+    const name = lastPart(id);
+    if (CONNECTION_STATE.test(id) || STICKY_REACH_NAMES.test(name)) {
+        return '';
+    }
+    const role = common?.role || '';
+    if (BATTERY_NAMES.test(name) && common?.type !== 'boolean') {
+        const unit = common?.unit;
+        const percent = role === 'value.battery' ? !unit || unit === '%' : unit === '%' || (!unit && common?.max === 100);
+        return percent ? 'value.battery' : '';
+    }
+    if (role !== 'value.battery' && exports.DEVICE_ROLES.includes(role)) {
+        return role;
+    }
+    if (LOW_BATTERY_NAMES.test(name) && (!common?.type || common.type === 'boolean')) {
+        return 'indicator.lowbat';
+    }
+    return '';
+}
+const HOUR = 3_600_000;
+/** A sensor that has not reported for this long is reported: a day, and an hour more for those that report daily */
+exports.SILENT_AFTER = 25 * HOUR;
+/** Adapters that compute their states: a value there that stays the same is no silent device */
+const COMPUTING_ADAPTERS = [
+    'javascript',
+    'scenes',
+    'statistics',
+    'sourceanalytix',
+    'linkeddevices',
+    'node-red',
+    'alias-manager',
+];
+const isSensorRole = (role) => !!role && /^(value|sensor)(\.|$)/.test(role);
+/**
+ * The presence of a person or of a phone, e.g. a client in the WLAN: it may stay the same for days, and it is no
+ * reachability of a device either (#3833)
+ */
+const PRESENCE_ROLE = 'sensor.presence';
+/** Last parts of IDs that tell of a battery or a radio, for adapters that give such states only the role `value` */
+const RADIO_NAMES = /^(batter(y|ie)(_?(level|low|percent(age)?))?|batt?|low_?bat(tery)?|rssi(_\w+)?|link_?quality|lqi|signal_?strength|available|reachable|unreach)$/i;
+/** A battery or radio state: what a device has that reports by itself, and not a folder of data or settings */
+const isRadio = (id, common) => !!deviceRole(id, common) || /^value\.(rssi|signal)/.test(common?.role || '') || RADIO_NAMES.test(lastPart(id));
+/** The nearest device above a state, else the nearest channel, else nothing: never the channel `info` of an instance */
+function deviceAbove(objects, id) {
+    const parts = id.split('.');
+    let channel = '';
+    for (let i = parts.length - 1; i > 2; i--) {
+        const parent = parts.slice(0, i).join('.');
+        if (i === 3 && parts[2] === 'info') {
+            break;
+        }
+        if (objects[parent]?.type === 'device') {
+            return parent;
+        }
+        if (!channel && objects[parent]?.type === 'channel') {
+            channel = parent;
+        }
+    }
+    return channel;
+}
+/** A client of an instance, e.g. `sonoff.0.info.clients.Apfel`, with the instance and the name */
+const CLIENT_STATE = /^([^.]+\.\d+)\.info\.clients\.([^.]+)$/;
+/** The first level of an instance, e.g. `sonoff.0.Apfel`, but not `sonoff.0.info` */
+const TOP_OBJECT = /^[^.]+\.\d+\.(?!info(\.|$))[^.]+/;
+/**
+ * The objects on the first level of instances that tell their reachability themselves: a state of a reachability
+ * role below it, or a `statusStates.onlineId` that points into it. A folder alone does not count: `mqtt.0` mirrors
+ * the topics, and a Shelly Gen2 publishes below its client ID (`mqtt.0.shellyplus1pm-a8032ab12345`), so its client
+ * in `mqtt.0.info.clients` is the only state that tells whether it is connected.
+ */
+function ownDevices(objects) {
+    const devices = new Set();
+    for (const [id, obj] of Object.entries(objects)) {
+        const top = TOP_OBJECT.exec(id)?.[0];
+        if (!top) {
+            continue;
+        }
+        const role = obj?.common?.role;
+        if (obj?.type === 'state' && id !== top && role && REACH_ROLES.includes(role)) {
+            devices.add(top);
+        }
+        const status = obj?.common?.statusStates;
+        const onlineTop = status?.onlineId && TOP_OBJECT.exec(status.onlineId)?.[0];
+        if (onlineTop) {
+            devices.add(onlineTop);
+        }
+    }
+    return devices;
+}
+/**
+ * The device of a state: the nearest device or channel above it, else its parent. A state about the instance itself,
+ * e.g. a client of an MQTT broker in `mqtt.0.info.clients`, stands for itself. A client that the instance has as its
+ * own device too, e.g. `sonoff.0.info.clients.Apfel` with `sonoff.0.Apfel`, is no device: it gives an empty string.
+ */
+function deviceOf(objects, id, devices) {
+    if (INFO_STATE.test(id)) {
+        const client = CLIENT_STATE.exec(id);
+        return client && devices().has(`${client[1]}.${client[2]}`) ? '' : id;
+    }
+    return deviceAbove(objects, id) || id.split('.').slice(0, -1).join('.');
+}
+/**
+ * Whether the states directly in an object have the same reachability role more than once: then it is a collection of
+ * targets that are reached each by itself, e.g. the hosts of a Ping instance, and no device. A device with
+ * `indicator.unreach` and `indicator.maintenance.unreach` has each role once.
+ */
+function isCollection(objects, parent) {
+    const prefix = `${parent}.`;
+    const roles = new Set();
+    for (const [id, obj] of Object.entries(objects)) {
+        if (obj?.type !== 'state' || !id.startsWith(prefix) || id.includes('.', prefix.length)) {
+            continue;
+        }
+        const role = deviceRole(id, obj.common);
+        if (REACH_ROLES.includes(role)) {
+            if (roles.has(role)) {
+                return true;
+            }
+            roles.add(role);
+        }
+    }
+    return false;
+}
+/**
+ * The states that tell when a sensor last reported, with their device: the read-only states of every device that has
+ * a sensor (a state with a role `value.*` or `sensor.*`) and a battery or a radio. Without the latter, many adapters
+ * would count: their channels of events, playlists or settings keep their values for days. The battery and the radio
+ * are no sensor themselves, and neither is a presence: a button, a remote control or a doorbell sends only when it is
+ * pressed, and a phone may be away for days (#3834). Only instances of enabled daemons are asked: an adapter that runs
+ * on a schedule writes only now and then, and one that computes its values reports nothing of a device.
+ */
+function reportStates(objects) {
+    const sensors = new Set();
+    const radios = new Set();
+    const candidates = new Map();
+    for (const [id, obj] of Object.entries(objects)) {
+        if (obj?.type !== 'state' || !deviceInstance(objects, id)) {
+            continue;
+        }
+        const device = deviceAbove(objects, id);
+        if (!device) {
+            continue;
+        }
+        const role = obj.common?.role;
+        const radio = isRadio(id, obj.common);
+        // A generic value can be technical status, e.g. AES_KEY on a Homematic push-button (#3858).
+        if (isSensorRole(role) && role !== 'value' && !radio && role !== PRESENCE_ROLE) {
+            sensors.add(device);
+        }
+        if (radio) {
+            radios.add(device);
+        }
+        if (obj.common?.write === false || isSensorRole(role) || radio) {
+            candidates.set(id, device);
+        }
+    }
+    for (const [id, device] of candidates) {
+        if (!sensors.has(device) || !radios.has(device)) {
+            candidates.delete(id);
+        }
+    }
+    return candidates;
+}
+/** An instance of an enabled daemon that talks to devices: the others do not confirm or report what devices do */
+function deviceInstance(objects, id) {
+    const instance = instanceOfId(id);
+    const common = objects[`system.adapter.${instance}`]?.common;
+    if (!instance ||
+        !common?.enabled ||
+        common.mode !== 'daemon' ||
+        COMPUTING_ADAPTERS.includes(common.name) ||
+        id.startsWith(`${instance}.info.`)) {
+        return null;
+    }
+    return instance;
+}
+/**
+ * The commands of the devices, with their device: the states that are written to make a device do something, and that
+ * the adapter confirms with `ack` when the device did it. Not the buttons, which have no value to confirm, and not
+ * the states that cannot be read.
+ */
+function commandStates(objects) {
+    const commands = new Map();
+    for (const [id, obj] of Object.entries(objects)) {
+        const common = obj?.common;
+        if (obj?.type !== 'state' ||
+            common?.write !== true ||
+            common.read === false ||
+            /^button(\.|$)/.test(common.role || '') ||
+            !deviceInstance(objects, id)) {
+            continue;
+        }
+        const device = deviceAbove(objects, id);
+        if (device) {
+            commands.set(id, device);
+        }
+    }
+    return commands;
+}
+/** Whether the instance runs and is connected: a stopped or disconnected one is reported on its own */
+const runStateIds = (instance) => [`system.adapter.${instance}.alive`, `${instance}.info.connection`];
+/** A signal this weak or weaker is reported: in dBm, as link quality (0 - 255) and in percent */
+exports.WEAK_SIGNAL = { dBm: -85, lqi: 30, percent: 20 };
+/** A weak signal is reported when it was weak at two checks in a row, the first at least this long ago */
+exports.WEAK_AFTER = HOUR;
+/** Last parts of IDs of the strength of a radio signal, for adapters that give such states only the role `value` */
+const SIGNAL_NAMES = /^(rssi(_\w+)?|link_?quality|lqi|signal_?strength)$/i;
+const LQI_NAMES = /^(link_?quality|lqi)$/i;
+/** The states with the strength of the radio signal of the devices, with their device */
+function signalStates(objects) {
+    const signals = new Map();
+    for (const [id, obj] of Object.entries(objects)) {
+        const role = obj?.common?.role || '';
+        if (obj?.type !== 'state' ||
+            !(/^value\.(rssi|signal|lqi)/.test(role) || SIGNAL_NAMES.test(lastPart(id))) ||
+            !deviceInstance(objects, id)) {
+            continue;
+        }
+        const device = deviceAbove(objects, id);
+        if (device) {
+            signals.set(id, device);
+        }
+    }
+    return signals;
+}
+/**
+ * How weak a signal is, for the message, e.g. "-88 dBm"; empty if it is not weak or its scale is unknown. A negative
+ * value is in dBm; a positive one in percent (unit `%` or a maximum of 100), or a link quality of 0 - 255 by its
+ * name or role. 0 is left out: many devices report it when they know no value.
+ */
+function weakSignal(id, common, val) {
+    if (typeof val !== 'number' || !Number.isFinite(val) || !val) {
+        return '';
+    }
+    if (val < 0) {
+        // a receiver hears no less than about -110 dBm: below, it is a code for "no value", e.g. -128
+        return val > -120 && val <= exports.WEAK_SIGNAL.dBm ? `${Math.round(val)} dBm` : '';
+    }
+    if (common?.unit === '%' || common?.max === 100) {
+        return val <= exports.WEAK_SIGNAL.percent ? `${Math.round(val)} %` : '';
+    }
+    if (LQI_NAMES.test(lastPart(id)) || /^value\.lqi/.test(common?.role || '')) {
+        return val <= exports.WEAK_SIGNAL.lqi ? `LQI ${Math.round(val)}` : '';
+    }
+    return '';
+}
+/**
+ * The devices whose radio signal is weak now, with the weakest of their signal states: only fresh values of
+ * running and connected instances. An old value says nothing about now, e.g. of a device that is offline.
+ */
+function weakSignals(objects, states, now) {
+    const weak = new Map();
+    const running = new Map();
+    for (const [id, device] of signalStates(objects)) {
+        const state = states[id];
+        if (!state?.ack || !state.ts || now - state.ts > exports.SILENT_AFTER) {
+            continue;
+        }
+        const text = weakSignal(id, objects[id]?.common, state.val);
+        if (!text) {
+            continue;
+        }
+        const instance = instanceOfId(id);
+        if (!running.has(instance)) {
+            const [alive, connection] = runStateIds(instance).map(stateId => states[stateId]?.val);
+            running.set(instance, alive === true && connection !== false);
+        }
+        const val = state.val;
+        const known = weak.get(device);
+        if (running.get(instance) && (!known || val < known.val)) {
+            weak.set(device, { id, text, val });
+        }
+    }
+    return weak;
+}
+/**
+ * The states of the device checks: of enabled instances only, the others keep their last values, and whether these
+ * instances run. Without `silent`, only the batteries and the reachability: the last reports of all sensors are many
+ * states. With `commands`, also the commands of the devices, for those that were not confirmed; with `signals`, the
+ * strength of their radio signals.
+ */
+function deviceStateIds(objects, silent = true, commands = false, signals = false) {
+    const ids = new Set(Object.entries(objects)
+        .filter(([id, obj]) => {
+        if (obj?.type !== 'state' || !deviceRole(id, obj.common)) {
+            return false;
+        }
+        const instance = instanceOfId(id);
+        return !!instance && !!objects[`system.adapter.${instance}`]?.common?.enabled;
+    })
+        .map(([id]) => id));
+    const instances = new Set([...ids].map(id => instanceOfId(id)));
+    for (const [id, device] of silent ? reportStates(objects) : []) {
+        ids.add(id);
+        instances.add(instanceOfId(device));
+    }
+    for (const [id, device] of commands ? commandStates(objects) : []) {
+        ids.add(id);
+        instances.add(instanceOfId(device));
+    }
+    for (const [id, device] of signals ? signalStates(objects) : []) {
+        ids.add(id);
+        instances.add(instanceOfId(device));
+    }
+    for (const instance of instances) {
+        runStateIds(instance).forEach(id => ids.add(id));
+    }
+    return [...ids];
+}
+/**
+ * A daemon that is stopped or has no connection: the runtime check reports the instance, and what it tells of its
+ * devices is old. An instance that runs on a schedule is not running most of the time.
+ */
+function instanceDown(objects, states, instance) {
+    if (objects[`system.adapter.${instance}`]?.common?.mode !== 'daemon') {
+        return false;
+    }
+    const [alive, connection] = runStateIds(instance).map(id => states[id]?.val);
+    return alive === false || connection === false;
+}
+/** The sensors that have not reported for longer than `SILENT_AFTER`, with the hours since their last report */
+function silentDevices(objects, states, now) {
+    const last = new Map();
+    for (const [id, device] of reportStates(objects)) {
+        const state = states[id];
+        // a command of the user is no report of the device
+        if (state?.ack && state.ts) {
+            last.set(device, Math.max(last.get(device) || 0, state.ts));
+        }
+        else if (!last.has(device)) {
+            last.set(device, 0);
+        }
+    }
+    const silent = new Map();
+    for (const [device, ts] of last) {
+        const [alive, connection] = runStateIds(instanceOfId(device)).map(id => states[id]?.val);
+        // a device that never reported is not silent but new, or not used
+        if (ts && now - ts > exports.SILENT_AFTER && alive === true && connection !== false) {
+            silent.set(device, Math.floor((now - ts) / HOUR));
+        }
+    }
+    return silent;
+}
+/** A command that is not confirmed after this time is reported: a device answers within seconds, a sleeping one in minutes */
+exports.UNCONFIRMED_AFTER = 10 * 60_000;
+/** The names of the reachability states that the adapter keeps itself, see `REACH_ROLES` */
+const REACH_NAMES = /^(online|available|reachable|unreach|alive|connected)$/i;
+/** An instance whose commands to so many devices are not confirmed is reported itself, instead of each device */
+const UNCONFIRMED_DEVICES_OF_ADAPTER = 3;
+/**
+ * The commands that their device has not confirmed for longer than `UNCONFIRMED_AFTER`, oldest first: of running
+ * and connected instances only, the others are reported themselves. A value that was never set is no command.
+ */
+function unconfirmedCommands(objects, states, now) {
+    const down = new Map();
+    const list = [];
+    for (const [id, device] of commandStates(objects)) {
+        const state = states[id];
+        if (!state || state.ack || !state.ts || now - state.ts < exports.UNCONFIRMED_AFTER || state.val == null) {
+            continue;
+        }
+        const instance = instanceOfId(id);
+        if (!down.has(instance)) {
+            const [alive, connection] = runStateIds(instance).map(stateId => states[stateId]?.val);
+            down.set(instance, alive !== true || connection === false);
+        }
+        if (down.get(instance)) {
+            continue;
+        }
+        const role = objects[id]?.common?.role || '';
+        list.push({
+            id,
+            device,
+            instance,
+            ts: state.ts,
+            action: typeof state.val === 'boolean' && /^switch(\.|$)/.test(role) ? (state.val ? 'on' : 'off') : 'set',
+            from: (state.from || '').replace(/^system\.(adapter|user)\./, ''),
+        });
+    }
+    return list.sort((a, b) => a.ts - b.ts);
+}
+/**
+ * The findings of the commands that were not confirmed, see `unconfirmedCommands`. A device that cannot be reached
+ * gets them in its finding of `unreachable` (in `waiting`). Did the device report something else after the command,
+ * it is there, but this part of it does not answer, e.g. in another mode or profile (`part`); else it does not answer
+ * at all (`device`), though its adapter does not report it as unreachable. An instance whose commands to several
+ * devices are not confirmed, and that confirmed no other command since, is reported itself (`adapter`): it does not
+ * set `ack`, or does not reach its devices.
+ */
+function checkUnconfirmed(objects, states, now, unreachable, waiting) {
+    const commands = unconfirmedCommands(objects, states, now);
+    if (!commands.length) {
+        return [];
+    }
+    const known = commandStates(objects);
+    // the last report of each device, and the last confirmed command of each instance
+    const answered = new Map();
+    const confirmed = new Map();
+    for (const [id, state] of Object.entries(states)) {
+        const role = objects[id]?.common?.role || '';
+        if (!state?.ack || !state.ts || REACH_ROLES.includes(role) || REACH_NAMES.test(lastPart(id))) {
+            continue;
+        }
+        const device = deviceAbove(objects, id);
+        if (device) {
+            answered.set(device, Math.max(answered.get(device) || 0, state.ts));
+        }
+        if (known.has(id)) {
+            const instance = instanceOfId(id);
+            confirmed.set(instance, Math.max(confirmed.get(instance) || 0, state.ts));
+        }
+    }
+    const byDevice = new Map();
+    for (const command of commands) {
+        if (unreachable.has(command.device)) {
+            waiting.set(command.device, [...(waiting.get(command.device) || []), command]);
+        }
+        else {
+            byDevice.set(command.device, [...(byDevice.get(command.device) || []), command]);
+        }
+    }
+    const minutes = (ts) => Math.floor((now - ts) / 60_000);
+    const findings = [];
+    const byInstance = new Map();
+    for (const list of byDevice.values()) {
+        byInstance.set(list[0].instance, [...(byInstance.get(list[0].instance) || []), list]);
+    }
+    for (const [instance, devices] of byInstance) {
+        const oldest = Math.min(...devices.map(list => list[0].ts));
+        if (devices.length >= UNCONFIRMED_DEVICES_OF_ADAPTER && (confirmed.get(instance) || 0) < oldest) {
+            findings.push({
+                id: `unconfirmed/${instance}`,
+                check: 'unconfirmed',
+                lens: 'devices',
+                severity: 'warning',
+                subject: instance,
+                value: `${minutes(oldest)}|adapter|${devices.length}`,
+                ids: devices.flat().map(command => command.id),
+                link: instanceLink(instance),
+            });
+            continue;
+        }
+        for (const list of devices) {
+            const [first] = list;
+            const kind = (answered.get(first.device) || 0) > first.ts ? 'part' : 'device';
+            findings.push({
+                id: `unconfirmed/${first.device}`,
+                check: 'unconfirmed',
+                lens: 'devices',
+                severity: 'warning',
+                subject: first.device,
+                value: `${minutes(first.ts)}|${kind}|${first.action}|${first.from}`,
+                ids: list.map(command => command.id),
+                link: objectLink(first.id),
+            });
+        }
+    }
+    return findings;
+}
+/**
+ * Empty batteries, devices that cannot be reached, sensors that are silent, commands that were not confirmed and weak
+ * radio signals: the subject is the ID of the device
+ *
+ * @param objects all objects
+ * @param states the states of `deviceStateIds`
+ * @param now the clock
+ * @param weakSince since when the signal of each device is weak, by the checks before (see `runAudit`)
+ */
+function checkDevices(objects, states, now, weakSince = {}) {
+    const battery = new Map();
+    const unreachable = new Set();
+    // A device with an `unreach` state is judged by it alone, not by its `reachable` state: an adapter that keeps both,
+    // e.g. shelly with `unreachable` and `online`, judges there whether the device missed its time, and a device on
+    // battery that sleeps is not online but not unreachable either.
+    const flagged = [];
+    const unreachSet = new Set();
+    const withUnreach = new Set();
+    const notReachable = new Set();
+    const down = new Map();
+    const collections = new Map();
+    // a target of a collection is unreachable by itself, and not the collection
+    const unreachableOf = (id, device) => {
+        if (device === id) {
+            return id;
+        }
+        if (!collections.has(device)) {
+            collections.set(device, isCollection(objects, device));
+        }
+        return collections.get(device) ? id : device;
+    };
+    // computed once, and only if an instance has clients
+    let devices;
+    const getDevices = () => (devices ||= ownDevices(objects));
+    for (const [id, state] of Object.entries(states)) {
+        const common = objects[id]?.common;
+        const role = deviceRole(id, common);
+        const instance = instanceOfId(id);
+        if (!state || !common || !role || !instance) {
+            continue;
+        }
+        if (!down.has(instance)) {
+            down.set(instance, instanceDown(objects, states, instance));
+        }
+        if (down.get(instance)) {
+            continue;
+        }
+        const device = deviceOf(objects, id, getDevices);
+        if (!device) {
+            continue;
+        }
+        switch (role) {
+            case 'indicator.lowbat':
+            case 'indicator.maintenance.lowbat':
+                if (state.val === true || state.val === 1 || state.val === 'true') {
+                    battery.set(device, battery.get(device) || '');
+                }
+                break;
+            case 'value.battery':
+                // only percentages: a voltage cannot be judged without knowing the battery
+                if ((common.unit === '%' || !common.unit) && typeof state.val === 'number' && state.val < 15) {
+                    battery.set(device, `${Math.round(state.val)} %`);
+                }
+                break;
+            case 'indicator.unreach':
+            case 'indicator.maintenance.unreach':
+                if (state.val !== null && state.val !== undefined) {
+                    const key = unreachableOf(id, device);
+                    withUnreach.add(key);
+                    if (state.val === true || state.val === 1 || state.val === 'true') {
+                        unreachSet.add(key);
+                        flagged.push(key);
+                    }
+                }
+                break;
+            case 'indicator.reachable':
+                if (state.val === false || state.val === 0 || state.val === 'false') {
+                    const key = unreachableOf(id, device);
+                    notReachable.add(key);
+                    flagged.push(key);
+                }
+                break;
+        }
+    }
+    for (const key of flagged) {
+        if (unreachSet.has(key) || (notReachable.has(key) && !withUnreach.has(key))) {
+            unreachable.add(key);
+        }
+    }
+    const silent = [...silentDevices(objects, states, now)]
+        // an unreachable device is reported as such
+        .filter(([device]) => !unreachable.has(device))
+        .map(([device, hours]) => ({
+        id: `silent/${device}`,
+        check: 'silent',
+        lens: 'devices',
+        severity: 'warning',
+        subject: device,
+        value: String(hours),
+        link: objectLink(device),
+    }));
+    const waiting = new Map();
+    const unconfirmed = checkUnconfirmed(objects, states, now, unreachable, waiting);
+    const weak = [...weakSignals(objects, states, now)]
+        // an unreachable device is reported as such
+        .filter(([device]) => !unreachable.has(device) && now - (weakSince[device] ?? now) >= exports.WEAK_AFTER)
+        .map(([device, signal]) => ({
+        id: `weakSignal/${device}`,
+        check: 'weakSignal',
+        lens: 'devices',
+        severity: 'warning',
+        subject: device,
+        value: signal.text,
+        link: objectLink(signal.id),
+    }));
+    return [
+        ...[...unreachable].map((device) => {
+            const commands = waiting.get(device);
+            return {
+                id: `unreachable/${device}`,
+                check: 'unreachable',
+                lens: 'devices',
+                severity: 'warning',
+                subject: device,
+                // the oldest command that waits for the device, e.g. `360|off`
+                ...(commands
+                    ? {
+                        value: `${Math.floor((now - commands[0].ts) / 60_000)}|${commands[0].action}`,
+                        ids: commands.map(command => command.id),
+                    }
+                    : {}),
+                link: objectLink(device),
+            };
+        }),
+        ...[...battery]
+            // an unreachable device reports old values
+            .filter(([device]) => !unreachable.has(device))
+            .map(([device, level]) => ({
+            id: `lowBattery/${device}`,
+            check: 'lowBattery',
+            lens: 'devices',
+            severity: 'warning',
+            subject: device,
+            value: level,
+            link: objectLink(device),
+        })),
+        ...silent,
+        ...unconfirmed,
+        ...weak,
+    ];
+}
+/** The states of backitup that tell about the last backup */
+function backupStateIds(objects) {
+    return Object.keys(objects)
+        .filter(id => /^system\.adapter\.backitup\.\d+$/.test(id) && objects[id]?.common?.enabled)
+        .flatMap(id => {
+        const instance = id.replace(/^system\.adapter\./, '');
+        return [`${instance}.history.iobrokerLastTime`, `${instance}.history.iobrokerSuccess`];
+    });
+}
+const DAY = 86_400_000;
+/** Is there a recent backup? Only backitup is known: other ways of a backup cannot be seen from here */
+function checkBackup(objects, states, now) {
+    const instances = Object.keys(objects)
+        .filter(id => /^system\.adapter\.backitup\.\d+$/.test(id))
+        .map(id => id.replace(/^system\.adapter\./, ''));
+    const enabled = instances.filter(instance => objects[`system.adapter.${instance}`]?.common?.enabled);
+    if (!enabled.length) {
+        return [
+            {
+                id: 'noBackup',
+                check: 'noBackup',
+                lens: 'recovery',
+                severity: 'warning',
+                subject: instances[0] || 'backitup',
+                link: instances.length ? instanceLink(instances[0]) : '#tab-adapters',
+            },
+        ];
+    }
+    const last = enabled
+        .map(instance => ({ instance, time: states[`${instance}.history.iobrokerLastTime`] }))
+        .filter(({ time }) => time && typeof time.val === 'string' && time.lc && !/^No backups/i.test(time.val))
+        .sort((a, b) => (b.time.lc || 0) - (a.time.lc || 0))[0];
+    if (!last) {
+        return [
+            {
+                id: `noBackup/${enabled[0]}`,
+                check: 'noBackup',
+                lens: 'recovery',
+                severity: 'warning',
+                subject: enabled[0],
+                link: instanceLink(enabled[0]),
+            },
+        ];
+    }
+    const findings = [];
+    const days = Math.floor((now - (last.time.lc || 0)) / DAY);
+    if (days >= 8) {
+        findings.push({
+            id: `oldBackup/${last.instance}`,
+            check: 'oldBackup',
+            lens: 'recovery',
+            severity: days >= 30 ? 'error' : 'warning',
+            subject: last.instance,
+            value: String(days),
+            link: instanceLink(last.instance),
+        });
+    }
+    if (states[`${last.instance}.history.iobrokerSuccess`]?.val === false) {
+        findings.push({
+            id: `failedBackup/${last.instance}`,
+            check: 'failedBackup',
+            lens: 'recovery',
+            severity: 'error',
+            subject: last.instance,
+            link: instanceLink(last.instance),
+        });
+    }
+    return findings;
+}
+/** A state of the user that nobody wrote for this long, and that nothing uses, is reported */
+exports.UNUSED_AFTER = 365 * DAY;
+/** A value of this many characters is big, ten times as many is a warning */
+exports.BIG_VALUE = 100_000;
+/**
+ * The adapters a user creates states with: such a state belongs to the user, not to the adapter. What node-red
+ * creates counts as its own: its flows are files, which do not tell what they use
+ */
+const USER_TOOLS = ['admin', 'javascript', 'mcp', 'simple-api', 'rest-api', 'web'];
+/**
+ * Adapters that keep the IDs they use in files, not in objects: if they do not tell their usages themselves
+ * (`getStateUsages`), it cannot be seen here whether they use a state
+ */
+const FILE_USERS = ['vis', 'vis-2', 'node-red', 'lovelace', 'jarvis'];
+/** The states of the user: in `0_userdata.0` and those that scripts make in `javascript.X` */
+const USER_STATE = /^(0_userdata\.0|javascript\.\d+)\./;
+/** Last parts of IDs of states that hold a password or a token */
+const SECRET_NAMES = /^(password|passwort|passwd|pwd|secret|client_?secret|api_?key|access_?token|token)$/i;
+/** A private key in PEM, not encrypted */
+const PRIVATE_KEY = /-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH) )?PRIVATE KEY-----/;
+/** The states that the checks of the data of the user read */
+function userStateIds(objects) {
+    return Object.keys(objects).filter(id => objects[id]?.type === 'state' && USER_STATE.test(id));
+}
+/** A pattern of a usage (`*` as wildcard or `/.../flags`) as a regular expression; one that is wrong matches all */
+function usagePattern(pattern) {
+    const regex = /^\/(.+)\/([a-z]*)$/.exec(pattern);
+    try {
+        return regex
+            ? new RegExp(regex[1], regex[2])
+            : new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
+    }
+    catch {
+        return /.*/;
+    }
+}
+/** So many characters after the start of an ID in a text are looked at, see {@link mentionTest} */
+const MENTION_LENGTH = 250;
+/**
+ * Whether an ID stands in a text, for many IDs: all scripts together may have several MB. The places where
+ * `<adapter>.<n>.` stands are collected once, and the IDs are searched only there.
+ */
+function mentionTest(text) {
+    const places = new Map();
+    const known = new Map();
+    const placesOf = (start) => {
+        let result = places.get(start);
+        if (result === undefined) {
+            const found = new Set();
+            for (let pos = text.indexOf(start); pos !== -1; pos = text.indexOf(start, pos + 1)) {
+                found.add(text.slice(pos, pos + MENTION_LENGTH).split('\n', 1)[0]);
+            }
+            result = [...found].join('\n');
+            places.set(start, result);
+        }
+        return result;
+    };
+    return id => {
+        let result = known.get(id);
+        if (result === undefined) {
+            const start = /^[^.]+\.[^.]+\./.exec(id)?.[0];
+            result = (start && id.length <= MENTION_LENGTH && !id.includes('\n') ? placesOf(start) : text).includes(id);
+            known.set(id, result);
+        }
+        return result;
+    };
+}
+/**
+ * Whether something may use a state: what the instances and the objects tell (`getStateUsages`), an ID of it or of
+ * its parent in the settings of an instance, in a script or in a chart (to find also IDs that a script puts
+ * together), or the adapter that created it is still there. When in doubt, it is used.
+ */
+function usageTest(objects, usages) {
+    const exact = new Set();
+    const patterns = [];
+    for (const data of Object.values(usages.sources)) {
+        for (const usage of data.usages) {
+            if (usage.pattern) {
+                patterns.push(usagePattern(usage.id));
+            }
+            else {
+                exact.add(usage.id);
+            }
+        }
+    }
+    const texts = [];
+    for (const obj of Object.values(objects)) {
+        if (obj?.type === 'instance' || obj?.type === 'chart') {
+            texts.push(JSON.stringify(obj.native || {}));
+        }
+        else if (obj?.type === 'script' && typeof obj.common?.source === 'string') {
+            texts.push(obj.common.source);
+        }
+    }
+    const isMentioned = mentionTest(texts.join('\n'));
+    return id => {
+        const parts = id.split('.');
+        const parent = parts.slice(0, -1).join('.');
+        const common = objects[id]?.common;
+        const creator = instanceOfId((objects[id]?.from || '').replace(/^system\.adapter\./, ''));
+        return (
+        // the state or one of its folders
+        parts.some((_, i) => i > 1 && exact.has(parts.slice(0, i + 1).join('.'))) ||
+            patterns.some(pattern => pattern.test(id)) ||
+            // a text with the ID has its parent, too
+            isMentioned(parts.length > 3 ? parent : id) ||
+            !!common?.smartName ||
+            Object.values(common?.custom || {}).some(Boolean) ||
+            // an adapter keeps its data here, e.g. keys that survive a new installation
+            (!!creator && !USER_TOOLS.includes(creator.replace(/\.\d+$/, '')) && !!objects[`system.adapter.${creator}`]));
+    };
+}
+/** The usages without the patterns: a pattern finds only states with an object, or waits for one that is written */
+function exactUsages(usages) {
+    return {
+        sources: Object.fromEntries(Object.entries(usages?.sources || {}).map(([source, data]) => [
+            source,
+            { ...data, usages: data.usages.filter(usage => !usage.pattern) },
+        ])),
+    };
+}
+/**
+ * States of the user that nobody wrote for a year (or never, and the object is a year old) and that nothing uses,
+ * by folder. Only in `0_userdata.0`: the states of the scripts are written by them. Not when an instance could not
+ * tell its usages: then nothing is sure.
+ */
+function checkUnused(objects, states, usages, now) {
+    if (Object.values(usages.sources).some(data => data.notRunning || data.timeout || data.error)) {
+        return [];
+    }
+    const used = usageTest(objects, usages);
+    const unused = new Map();
+    const all = new Map();
+    for (const id of userStateIds(objects)) {
+        if (!id.startsWith('0_userdata.0.')) {
+            continue;
+        }
+        const parent = id.slice(0, id.lastIndexOf('.'));
+        all.set(parent, (all.get(parent) || 0) + 1);
+        const written = states[id]?.ts || 0;
+        const old = written ? now - written > exports.UNUSED_AFTER : now - (objects[id]?.ts || now) > exports.UNUSED_AFTER;
+        if (old && !used(id)) {
+            unused.set(parent, [...(unused.get(parent) || []), id]);
+        }
+    }
+    // the adapters that may use them without telling
+    const blind = Object.keys(objects)
+        .filter(id => objects[id]?.type === 'instance' &&
+        objects[id]?.common?.enabled &&
+        FILE_USERS.includes(String(objects[id]?.common?.name)) &&
+        !usages.sources[id.replace(/^system\.adapter\./, '')])
+        .map(id => id.replace(/^system\.adapter\./, ''));
+    return [...unused].map(([parent, ids]) => {
+        // a folder that holds only these states goes with them
+        const whole = parent !== '0_userdata.0' &&
+            all.get(parent) === ids.length &&
+            !Object.keys(objects).some(id => id.startsWith(`${parent}.`) && objects[id]?.type !== 'state' && id !== parent);
+        return {
+            id: `unusedState/${parent}`,
+            check: 'unusedState',
+            lens: 'tidy',
+            severity: 'info',
+            subject: parent,
+            value: blind.length ? `${ids.length}|${blind.join(', ')}` : String(ids.length),
+            ids: ids.sort(),
+            link: objectLink(parent),
+            fix: { type: 'delete', ids: whole ? [parent] : ids },
+        };
+    });
+}
+/** The length of a value as text, as it is stored */
+function valueSize(val) {
+    if (typeof val === 'string') {
+        return val.length;
+    }
+    try {
+        return JSON.stringify(val)?.length || 0;
+    }
+    catch {
+        return 0;
+    }
+}
+/**
+ * The data of the user: states that nothing uses (with the usages, null if they could not be asked), very big
+ * values and passwords or keys in plain text. The values themselves are never part of a finding.
+ *
+ * @param objects all objects
+ * @param states the states of `userStateIds`
+ * @param usages what the instances and objects tell about the usages, null if not asked
+ * @param now the clock
+ */
+function checkUserStates(objects, states, usages, now) {
+    const findings = usages ? checkUnused(objects, states, usages, now) : [];
+    for (const id of userStateIds(objects)) {
+        const val = states[id]?.val;
+        if (val === null || val === undefined) {
+            continue;
+        }
+        const size = valueSize(val);
+        if (size >= exports.BIG_VALUE) {
+            findings.push({
+                id: `bigValue/${id}`,
+                check: 'bigValue',
+                lens: 'tidy',
+                severity: size >= exports.BIG_VALUE * 10 ? 'warning' : 'info',
+                subject: id,
+                value: String(size),
+                link: objectLink(id),
+            });
+        }
+        const key = typeof val === 'string' && PRIVATE_KEY.test(val);
+        const password = !key && typeof val === 'string' && val.trim().length >= 6 && SECRET_NAMES.test(lastPart(id));
+        if (key || password) {
+            const creator = (objects[id]?.from || '').replace(/^system\.adapter\./, '');
+            const madeBy = !USER_TOOLS.includes(creator.replace(/\.\d+$/, '')) && instanceOfId(creator) ? creator : '';
+            findings.push({
+                id: `plainSecret/${id}`,
+                check: 'plainSecret',
+                lens: 'security',
+                severity: key ? 'warning' : 'info',
+                subject: id,
+                value: `${key ? 'key' : 'password'}${madeBy ? `|${madeBy}` : ''}`,
+                link: objectLink(id),
+            });
+        }
+    }
+    return findings;
+}
+/** A certificate is reported this long before it ends: acme renews 30 days before, so one that is left is not renewed */
+exports.CERTIFICATE_WARN_DAYS = 14;
+/** When a certificate in PEM ends, in ms: `null` for a file (it may be on another host) or a text that is no certificate */
+function certificateEnd(pem) {
+    if (typeof pem !== 'string' || !pem.includes('-----BEGIN CERTIFICATE-----')) {
+        return null;
+    }
+    try {
+        const end = Date.parse(new node_crypto_1.X509Certificate(pem).validTo);
+        return Number.isFinite(end) ? end : null;
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * Certificates of the servers that end soon or have ended: the ones in the system settings (the default certificate is
+ * made for one year and renewed only by an upgrade of the js-controller after it ended) and the collections of acme.
+ * Only the certificates that an enabled instance with `secure` uses are checked.
+ */
+function checkCertificates(objects, now) {
+    const native = objects['system.certificates']?.native;
+    if (!native) {
+        return [];
+    }
+    const certificates = native.certificates || {};
+    const collections = native.collections || {};
+    /** The instances that use a certificate, by `certificate/<name>` and `collection/<id>` */
+    const users = new Map();
+    const use = (key, instance) => {
+        users.set(key, [...(users.get(key) || []), instance]);
+    };
+    for (const [id, obj] of Object.entries(objects)) {
+        if (obj?.type !== 'instance' || !obj.common.enabled) {
+            continue;
+        }
+        const settings = obj.native;
+        if (!settings || settings.secure !== true) {
+            continue;
+        }
+        const instance = id.replace(/^system\.adapter\./, '');
+        // only servers have `certPublic`, other adapters use `secure` for the connection to their device. The web
+        // server of ioBroker falls back to the default certificate
+        if ('certPublic' in settings) {
+            const name = typeof settings.certPublic === 'string' && settings.certPublic ? settings.certPublic : 'defaultPublic';
+            use(`certificate/${name}`, instance);
+        }
+        if (typeof settings.leCollection === 'string' && settings.leCollection) {
+            use(`collection/${settings.leCollection}`, instance);
+        }
+        else if (settings.leCollection === true) {
+            Object.keys(collections).forEach(collection => use(`collection/${collection}`, instance));
+        }
+    }
+    const findings = [];
+    for (const [key, instances] of users) {
+        const slash = key.indexOf('/');
+        const kind = key.substring(0, slash);
+        const name = key.substring(slash + 1);
+        const collection = kind === 'collection' ? collections[name] : null;
+        const end = kind === 'collection'
+            ? collection?.tsExpires || certificateEnd(collection?.cert)
+            : certificateEnd(certificates[name]);
+        if (!end || end - now > exports.CERTIFICATE_WARN_DAYS * DAY) {
+            continue;
+        }
+        const check = end <= now ? 'certificateExpired' : 'certificateExpiring';
+        findings.push({
+            id: `${check}/${key}`,
+            check,
+            lens: 'security',
+            severity: check === 'certificateExpired' ? 'error' : 'warning',
+            subject: collection?.domains?.length ? collection.domains.join(', ') : name,
+            value: new Date(end).toISOString().substring(0, 10),
+            ids: [...new Set(instances)].sort(),
+            // acme renews its collections, the other certificates are in the system settings
+            link: typeof collection?.from === 'string' && collection.from
+                ? `#tab-instances/config/system.adapter.${collection.from}`
+                : '#tab-health/system/tabCertificates',
+        });
+    }
+    return findings;
+}
+/** Whether only the host itself can reach this address */
+function isLoopback(address) {
+    return /^(127\.|::ffff:127\.)/.test(address) || address === '::1' || address === 'localhost';
+}
+/** Whether a bind address means all interfaces */
+function isAnyAddress(address) {
+    return !address || address === '0.0.0.0' || address === '::';
+}
+/**
+ * The public address of an instance, for OAuth: its own, or that of an extension that runs in it
+ *
+ * @param objects all objects
+ * @param instance e.g. `web.0`
+ * @param own the `publicUrl` in the settings of the instance
+ */
+function publicUrl(objects, instance, own) {
+    if (typeof own === 'string' && own) {
+        return true;
+    }
+    return Object.values(objects).some(obj => {
+        if (obj?.type !== 'instance' || !obj.common.enabled) {
+            return false;
+        }
+        const native = obj.native;
+        return !!native?.publicUrl && (native.webInstance === instance || native.webInstance === '*');
+    });
+}
+/**
+ * The databases of objects and states that are open in the network without a password, from the settings of each
+ * running host (`iobroker.json`, host command `readBaseSettings`). The database server of js-controller (jsonl, file)
+ * knows no password: listening on the network, it lets everybody there read and change everything. Multihost needs
+ * that, then only the other hosts should reach the port. A Redis that is not on the host itself should have a
+ * password; only whether one is set is looked at. The value is `<objects|states>|<type>|<port>`.
+ *
+ * @param objects all objects
+ * @param settings the settings of the hosts by their ID (`system.host.<name>`), missing for a host that did not answer
+ */
+function checkDatabases(objects, settings) {
+    const findings = [];
+    for (const [hostId, config] of Object.entries(settings)) {
+        const host = objects[hostId];
+        if (!config || host?.type !== 'host') {
+            continue;
+        }
+        // the addresses of the host tell its own database server from the one of another host it connects to
+        const own = new Set();
+        const interfaces = (host.native?.hardware
+            ?.networkInterfaces || {});
+        for (const list of Object.values(interfaces)) {
+            for (const one of list || []) {
+                if (one?.address) {
+                    own.add(one.address);
+                }
+            }
+        }
+        const multihost = !!config.multihostService?.enabled;
+        for (const kind of ['objects', 'states']) {
+            const db = config[kind];
+            if (!db) {
+                continue;
+            }
+            const addresses = (Array.isArray(db.host) ? db.host : [db.host ?? '']).map(String);
+            const port = Array.isArray(db.port) ? db.port.join(', ') : String(db.port ?? '');
+            let severity = null;
+            if (db.type === 'jsonl' || db.type === 'file') {
+                const address = addresses[0];
+                if (!isLoopback(address) && (isAnyAddress(address) || own.has(address))) {
+                    severity = multihost ? 'warning' : 'error';
+                }
+            }
+            else if (db.type === 'redis' && !db.options?.auth_pass && addresses.some(one => !isLoopback(one))) {
+                severity = 'warning';
+            }
+            if (severity) {
+                findings.push({
+                    id: `databaseOpen/${hostId}/${kind}`,
+                    check: 'databaseOpen',
+                    lens: 'security',
+                    severity,
+                    subject: hostId,
+                    value: `${kind}|${db.type}|${port}`,
+                    link: '#tab-hosts',
+                });
+            }
+        }
+    }
+    return findings;
+}
+/** The password that every installation of ioBroker starts with */
+const DEFAULT_PASSWORD = 'iobroker';
+/**
+ * The user admin still has the default password of the installation
+ *
+ * @param objects all objects
+ * @param isDefault whether js-controller accepted the default password for `admin`
+ */
+function checkDefaultPassword(objects, isDefault) {
+    const admin = objects['system.user.admin'];
+    if (!isDefault || admin?.type !== 'user' || admin.common?.enabled === false) {
+        return [];
+    }
+    return [
+        {
+            id: 'defaultPassword/system.user.admin',
+            check: 'defaultPassword',
+            lens: 'security',
+            severity: 'error',
+            subject: 'system.user.admin',
+            link: '#tab-users',
+        },
+    ];
+}
+/** Everything that only needs the objects and the usages */
+function auditObjects(objects, usages, now, states = {}) {
+    return [
+        ...checkInstances(objects, states),
+        ...checkReferences(objects),
+        ...checkUsages(objects, usages),
+        ...checkLeftovers(objects),
+        ...checkStructure(objects),
+        ...checkEmptyEnums(objects),
+        ...checkHosts(objects, now),
+        ...checkCertificates(objects, now),
+    ];
+}
+/** The findings about devices: they show the icon of the device */
+exports.DEVICE_CHECKS = ['lowBattery', 'unreachable', 'silent', 'unconfirmed', 'weakSignal'];
+/** A bigger icon (a data URL) is not sent to the browser */
+const MAX_ICON_LENGTH = 32_768;
+/**
+ * The icon of an object, as the object browser shows it: a data URL or a URL as it is, a file of the adapter as
+ * `adapter/<name>/<file>` (below admin). Without an icon of its own, the icon of the channel or device above it.
+ *
+ * @param objects all objects
+ * @param id the ID of the object, e.g. `shelly.0.ble.38:39:8f:73:8c:8b`
+ */
+function objectIcon(objects, id) {
+    const parts = id.split('.');
+    // not the instance itself (`shelly.0`)
+    for (let i = parts.length; i > 2; i--) {
+        const icon = objects[parts.slice(0, i).join('.')]?.common?.icon;
+        // one or two characters are an emoji, not a picture
+        if (typeof icon !== 'string' || icon.length <= 2 || icon.length > MAX_ICON_LENGTH) {
+            continue;
+        }
+        if (/^(data:image\/|https?:\/\/)/.test(icon)) {
+            return icon;
+        }
+        return `adapter/${parts[0]}/${icon.replace(/^\/+/, '')}`;
+    }
+    return null;
+}
+/** Checks that need data of their own: switched off, it is not read */
+exports.COSTLY_CHECKS = [
+    'missingUsage',
+    'lowBattery',
+    'unreachable',
+    'silent',
+    'unconfirmed',
+    'weakSignal',
+    'unusedState',
+    'bigValue',
+    'plainSecret',
+    'databaseOpen',
+    'defaultPassword',
+    'adapterNoInstance',
+    'stateNoObject',
+];
+/**
+ * The deep check: all objects, the usages that the instances report and the states of batteries and backups. What
+ * the checks in `off` would need is not read; their other findings are left to the caller.
+ *
+ * @param source where the system is read from
+ * @param off the checks that are switched off
+ * @param now the clock, for the age of the reports and backups
+ * @param weakSince since when the radio signal of each device is weak, from the check before (`Audit.weakSignals`)
+ */
+async function runAudit(source, off, now = Date.now, weakSince = {}) {
+    const withoutObject = !!source.getStateIds && !off.includes('stateNoObject');
+    // IDs that cannot be read skip only this check, also when `getStateIds` throws at once
+    const readStateIds = async () => {
+        try {
+            return withoutObject ? await source.getStateIds() : [];
+        }
+        catch {
+            return [];
+        }
+    };
+    const [objects, allStateIds] = await Promise.all([source.getObjects(), readStateIds()]);
+    // only for these the values are read, for `ts` and `from`
+    const orphanStateIds = stateWithoutObjectIds(objects, allStateIds);
+    const devices = ['lowBattery', 'unreachable', 'silent', 'unconfirmed', 'weakSignal'].some(check => !off.includes(check));
+    const hosts = Object.keys(objects).filter(id => objects[id]?.type === 'host');
+    const databases = !!source.getBaseSettings && !off.includes('databaseOpen');
+    const adapterPackages = !!source.getInstalled && !off.includes('adapterNoInstance');
+    const userStates = ['unusedState', 'bigValue', 'plainSecret'].some(check => !off.includes(check));
+    const stateIds = [
+        ...(devices
+            ? deviceStateIds(objects, !off.includes('silent'), !off.includes('unconfirmed'), !off.includes('weakSignal'))
+            : []),
+        ...backupStateIds(objects),
+        ...usedResourceStateIds(objects),
+        ...(databases || adapterPackages ? hosts.map(id => `${id}.alive`) : []),
+        ...(userStates ? userStateIds(objects) : []),
+        ...orphanStateIds,
+    ];
+    let usagesError;
+    const [usages, states, adapters, isDefaultPassword] = await Promise.all([
+        off.includes('missingUsage') && off.includes('unusedState')
+            ? null
+            : source.getUsages().catch((error) => {
+                usagesError = error instanceof Error ? error.message : String(error);
+                return null;
+            }),
+        source.getStates(stateIds),
+        source.getAdapterHealth
+            ? source.getAdapterHealth(off).catch(() => ({ findings: [], sources: [] }))
+            : null,
+        source.checkPassword && !off.includes('defaultPassword')
+            ? source.checkPassword('admin', DEFAULT_PASSWORD).catch(() => false)
+            : false,
+    ]);
+    // a host that does not run is reported by the live check; only the running ones are asked
+    const aliveHosts = hosts.filter(id => states[`${id}.alive`]?.val);
+    const baseSettings = {};
+    const installed = {};
+    await Promise.all([
+        ...(databases ? aliveHosts : []).map(async (id) => {
+            baseSettings[id] = await source.getBaseSettings(id.replace(/^system\.host\./, '')).catch(() => null);
+        }),
+        ...(adapterPackages ? aliveHosts : []).map(async (id) => {
+            installed[id] = await source.getInstalled(id.replace(/^system\.host\./, '')).catch(() => null);
+        }),
+    ]);
+    const checkedAt = now();
+    // a signal that is weak now counts from the check where it was weak first; one that is fine again starts over
+    const weakNow = {};
+    if (!off.includes('weakSignal')) {
+        for (const device of weakSignals(objects, states, checkedAt).keys()) {
+            weakNow[device] = weakSince[device] ?? checkedAt;
+        }
+    }
+    const findings = [
+        ...auditObjects(objects, off.includes('missingUsage') ? null : usages, checkedAt, states),
+        ...checkDevices(objects, states, checkedAt, weakNow),
+        ...checkBackup(objects, states, checkedAt),
+        ...checkDatabases(objects, baseSettings),
+        ...checkInstalledAdapters(objects, installed),
+        ...checkStatesWithoutObject(objects, orphanStateIds, states, checkedAt, usages),
+        ...checkDefaultPassword(objects, isDefaultPassword),
+        ...(userStates ? checkUserStates(objects, states, off.includes('unusedState') ? null : usages, checkedAt) : []),
+        ...(adapters?.findings || []),
+    ];
+    const names = {};
+    const icons = {};
+    for (const finding of findings) {
+        const name = objects[finding.subject]?.common?.name;
+        if (name) {
+            names[finding.subject] = name;
+        }
+        const icon = exports.DEVICE_CHECKS.includes(finding.check) ? objectIcon(objects, finding.subject) : null;
+        if (icon) {
+            icons[finding.subject] = icon;
+        }
+    }
+    return {
+        // the caller leaves out the findings of the checks that are switched off
+        findings,
+        checkedAt,
+        usagesError,
+        names,
+        icons,
+        skipped: [
+            ...exports.COSTLY_CHECKS.filter(check => off.includes(check)),
+            // switched on again, the adapter has to be asked
+            ...new Set((adapters?.sources || []).filter(item => item.skipped).map(item => `adapter:${item.adapter}`)),
+        ],
+        adapters: adapters?.sources,
+        weakSignals: weakNow,
+    };
+}
+/** What a finding costs, by severity: many findings of one kind cost at most three times as much as one */
+const WEIGHT = { error: 8, warning: 3, info: 1 };
+/** Errors keep the score below 80, warnings below 95, an offline host below 20 */
+function score(findings, offline = false) {
+    const groups = new Map();
+    for (const finding of findings) {
+        const key = `${finding.lens}/${finding.check}`;
+        const group = groups.get(key);
+        const weight = WEIGHT[finding.severity];
+        if (group) {
+            group.count++;
+            group.weight = Math.max(group.weight, weight);
+        }
+        else {
+            groups.set(key, { lens: finding.lens, weight, count: 1 });
+        }
+    }
+    const cost = (lens) => [...groups.values()]
+        .filter(group => !lens || group.lens === lens)
+        .reduce((sum, group) => sum + group.weight * Math.min(3, 1 + Math.log2(group.count)), 0);
+    const cap = (value, list) => {
+        let result = Math.max(0, Math.round(100 - value));
+        if (list.some(finding => finding.severity === 'error')) {
+            result = Math.min(result, 79);
+        }
+        else if (list.some(finding => finding.severity === 'warning')) {
+            result = Math.min(result, 94);
+        }
+        else if (list.length) {
+            result = Math.min(result, 99);
+        }
+        return result;
+    };
+    const lenses = Object.fromEntries(exports.LENSES.map(lens => [
+        lens,
+        cap(cost(lens) * 2, findings.filter(finding => finding.lens === lens)),
+    ]));
+    let total = cap(cost(), findings);
+    if (offline) {
+        total = Math.min(total, 20);
+        lenses.running = Math.min(lenses.running, 20);
+    }
+    return { total, lenses };
+}
+//# sourceMappingURL=audit.js.map

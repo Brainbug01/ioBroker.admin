@@ -1,7 +1,7 @@
 {
   "common": {
     "name": "admin",
-    "version": "8.4.4",
+    "version": "8.4.5-bb.1",
     "titleLang": {
       "en": "Admin",
       "de": "Admin",
@@ -185,7 +185,7 @@
     "logTransporter": true,
     "stopBeforeUpdate": true,
     "eraseOnUpload": true,
-    "nogit": true,
+    "nogit": false,
     "welcomeScreenPro": [
       {
         "link": "admin/index.html",

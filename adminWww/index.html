@@ -1,0 +1,152 @@
+<!doctype html>
+<html
+    lang="en"
+    translate="no"
+>
+    <head>
+        <meta charset="utf-8" />
+        <link
+            rel="icon"
+            href="favicon.ico"
+        />
+        <meta
+            name="viewport"
+            content="width=device-width, initial-scale=1, user-scalable=no"
+        />
+        <meta
+            name="theme-color"
+            content="#000000"
+        />
+        <meta
+            name="description"
+            content="admin - ioBroker"
+        />
+        <link
+            rel="apple-touch-icon"
+            href="logo192.png"
+        />
+        <link
+            rel="stylesheet"
+            href="css/leaflet.css"
+        />
+        <link
+            rel="manifest"
+            href="manifest.json"
+            crossorigin="use-credentials"
+        />
+        <script type="text/javascript" onerror="setTimeout(function(){window.location.reload()}, 5000)" src="./lib/js/socket.io.js"></script>
+        <title>Admin</title>
+
+        <script>
+            window.loginHideLogo = '@@loginHideLogo@@';
+            window.loginMotto = '@@loginMotto@@';
+            window.login = '@@auth@@';
+            window.loginLogo = '@@loginLogo@@';
+            window.loginLink = '@@loginLink@@';
+            window.loginTitle = '@@loginTitle@@';
+            window.loginBackgroundColor = '@@loginBackgroundColor@@';
+            window.loginBackgroundImage = '@@loginBackgroundImage@@';
+
+            window.vendorPrefix = '@@vendorPrefix@@';
+            window.disableDataReporting = '@@disableDataReporting@@';
+
+            window.loadingBackgroundColor = '@@loadingBackgroundColor@@';
+            window.loadingBackgroundImage = '@@loadingBackgroundImage@@';
+            window.loadingHideLogo = '@@loadingHideLogo@@';
+            window.ssoActive = '@@ssoActive@@';
+            window.socketPath = '@@socketPath@@';
+            if (window.socketPath.startsWith('@@')) {
+                // dev mode: vite serves this file directly, so the server did not replace the placeholders
+                window.socketPath = '';
+            }
+        </script>
+        <style>.root{background-color:#ffffffde;border-radius:10px}.unsupported{text-align:center;background-color:#aaa;border-radius:4px;width:200px;margin:3rem auto auto;padding:10px;line-height:25px}.leaflet-container{width:100%;height:400px}</style>
+        <script>
+            setTimeout(() => {
+                const body = document.body;
+                if (window.location.search.includes('?login')) {
+                    if (window.vendorPrefix === 'HA') {
+                        body.style.backgroundColor = '#000000';
+                    } else if (
+                        window.loginBackgroundColor &&
+                        !window.loginBackgroundColor.includes('loginBackgroundColor')
+                    ) {
+                        // apply image and background color to the whole page as fast as possible
+                        body.style.backgroundColor = window.loginBackgroundColor;
+                    }
+                    if (window.loginBackgroundImage && !window.loginBackgroundImage.includes('loginBackgroundImage')) {
+                        body.style.backgroundImage = `url(${window.loginBackgroundImage})`;
+                        body.style.backgroundSize = 'cover';
+                    }
+                } else {
+                    if (window.vendorPrefix === 'HA') {
+                        body.style.backgroundColor = '#000000';
+                    } else if (
+                        window.loadingBackgroundColor &&
+                        !window.loadingBackgroundColor.includes('loadingBackgroundColor')
+                    ) {
+                        // apply image and background color to the whole page as fast as possible
+                        body.style.backgroundColor = window.loadingBackgroundColor;
+                    }
+                    if (
+                        window.loadingBackgroundImage &&
+                        !window.loadingBackgroundImage.includes('loadingBackgroundImage')
+                    ) {
+                        body.style.backgroundImage = `url(${window.loadingBackgroundImage})`;
+                        body.style.backgroundSize = 'cover';
+                    }
+                }
+            }, 0);
+
+            window.addEventListener(
+                'load',
+                function load(event) {
+                    window.removeEventListener('load', load, false);
+
+                    const isMsie = function () {
+                        const ua = window.navigator.userAgent;
+                        const msie = ua.indexOf('MSIE ');
+
+                        return msie > 0 || !!navigator.userAgent.match(/Trident.*rv\:11\./);
+                    };
+
+                    if (isMsie()) {
+                        const root = document.getElementById('root');
+
+                        root.classList.add('unsupported');
+
+                        root.innerHTML = 'Browser is not supported. Please use Firefox or Chrome.';
+                    }
+                },
+                false,
+            );
+        </script>
+      <script type="module" crossorigin src="./assets/mf-entry-bootstrap-0-991eccce.js"></script>
+      <link rel="modulepreload" crossorigin href="./assets/rolldown-runtime-Dxh6kD9_.js">
+      <link rel="modulepreload" crossorigin href="./assets/vite-preload-helper-nldAWQd6.js">
+      <link rel="modulepreload" crossorigin href="./assets/loadShare-eager-CTrZedxG.js">
+      <link rel="modulepreload" crossorigin href="./assets/prod-CTFaFkQu.js">
+      <link rel="modulepreload" crossorigin href="./assets/startOfWeek-DJph8SIW.js">
+      <link rel="modulepreload" crossorigin href="./assets/isWithinInterval-DraTyJ-p.js">
+      <link rel="modulepreload" crossorigin href="./assets/utils-C14qcw05.js">
+      <link rel="modulepreload" crossorigin href="./assets/AdminUtils-5oOKzF1a.js">
+      <link rel="modulepreload" crossorigin href="./assets/fast-deep-equal-CHpie76z.js">
+      <link rel="modulepreload" crossorigin href="./assets/dist-Nndhn3d_.js">
+      <link rel="modulepreload" crossorigin href="./assets/Cloud-C9Wgllta.js">
+      <link rel="modulepreload" crossorigin href="./assets/AceEditor-Q7MsafzU.js">
+      <link rel="modulepreload" crossorigin href="./assets/locationHash-CyRX8HwY.js">
+      <link rel="modulepreload" crossorigin href="./assets/VisibilityOffOutlined-sdEEt--f.js">
+      <link rel="modulepreload" crossorigin href="./assets/LockOutlined-CgUMx1-l.js">
+      <link rel="modulepreload" crossorigin href="./assets/lib-Dvdw-kwc.js">
+      <link rel="modulepreload" crossorigin href="./assets/permissions-BVrizZnm.js">
+      <link rel="modulepreload" crossorigin href="./assets/adminSettings-BEu1Iyhc.js">
+      <link rel="modulepreload" crossorigin href="./assets/ctrlEnter-CruFIPb_.js">
+      <link rel="modulepreload" crossorigin href="./assets/RestartAlt-Ch2uLGq0.js">
+      <link rel="modulepreload" crossorigin href="./assets/SystemUpdateAlt-D3mblDoL.js">
+      <link rel="stylesheet" crossorigin href="./assets/index-DuGmBdyF.css">
+    <link rel="modulepreload" crossorigin href="./assets/hostInit-Bh8GlJoe.js"><link rel="modulepreload" crossorigin href="./assets/index-BeEjziAA.js"><link rel="modulepreload" crossorigin href="./remoteEntry.js"><link rel="modulepreload" crossorigin href="./assets/_virtual_mf-localSharedImportMap___mfe_internal__iobroker_admin__mf_owner__1-CDvrJ1wV.js"><link rel="modulepreload" crossorigin href="./assets/helpers-k6b77m85.js"></head>
+    <body>
+        <noscript>You need to enable JavaScript to run this app.</noscript>
+        <div id="root"></div>
+    </body>
+</html>
