@@ -56,6 +56,7 @@ import DiskDialog from './DiskDialog';
 import Figure from './Figure';
 import FixDialog from './FixDialog';
 import HouseView from './HouseView';
+import IdList from './IdList';
 import {
     checkQuip,
     checkTitle,
@@ -278,6 +279,7 @@ function HealthPageContent({ socket, lang, canFix, showNotifications, t: transla
     const [lens, setLens] = useState<Lens | null>(null);
     const [open, setOpen] = useState<string[]>([]);
     const [showIgnored, setShowIgnored] = useState(false);
+    const [showDiagnostics, setShowDiagnostics] = useState(false);
     const [fixing, setFixing] = useState<Item[]>([]);
     const [result, setResult] = useState<{ fixed: number; errors: string[] } | null>(null);
     const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
@@ -322,18 +324,22 @@ function HealthPageContent({ socket, lang, canFix, showNotifications, t: transla
             (!isCheckOff(item.check, checksOff) && !(starting && item.check === 'unreachable')),
     );
     const active = checked.filter(item => !ignored.includes(item.id));
+    // what an adapter has to repair in its own objects: listed apart, and not counted
+    const counted = active.filter(item => !item.diagnostic);
     // the admin adapter scores what counts, with the same lists
     const total = details?.report.score ?? 100;
     const lenses = details?.report.lenses;
     const fixable = canFix ? active.filter(item => item.fix) : [];
-    const top = active.find(item => item.severity !== 'info') || null;
+    const top = counted.find(item => item.severity !== 'info') || null;
     const loading = !details || (!audit && running);
     const counts = {
         error: active.filter(item => item.severity === 'error').length,
         warning: active.filter(item => item.severity === 'warning').length,
-        info: active.filter(item => item.severity === 'info').length,
+        info: counted.filter(item => item.severity === 'info').length,
     };
-    const shown = active.filter(item => !lens || item.lens === lens);
+    const inLens = active.filter(item => !lens || item.lens === lens);
+    const shown = inLens.filter(item => !item.diagnostic);
+    const diagnostics = inLens.filter(item => item.diagnostic);
     const hidden = checked.filter(item => ignored.includes(item.id) && (!lens || item.lens === lens));
 
     /** What the page shows, for the brain of Mio: the score, the areas and the findings, with the IDs of the repairs */
@@ -343,12 +349,15 @@ function HealthPageContent({ socket, lang, canFix, showNotifications, t: transla
             `Areas (0-100): ${LENSES.map(l => `${l} ${lenses?.[l] ?? 100}`).join(', ')}.`,
             active.length ? 'Findings:' : 'No findings.',
         ];
-        for (const item of active.slice(0, MIO_CONTEXT_ITEMS)) {
+        // the adapter diagnostics last: the adapter has to repair them, not the user
+        const ordered = [...counted, ...active.filter(item => item.diagnostic)];
+        for (const item of ordered.slice(0, MIO_CONTEXT_ITEMS)) {
             const repair = item.fix && canFix ? ` | repair: yes (${fixText(item, t)})` : '';
-            lines.push(`- id=${item.id} | ${item.severity} | ${item.lens} | ${item.message}${repair}`);
+            const diagnostic = item.diagnostic ? ' | adapter diagnostic: the adapter has to fix it, not counted' : '';
+            lines.push(`- id=${item.id} | ${item.severity} | ${item.lens} | ${item.message}${repair}${diagnostic}`);
         }
-        if (active.length > MIO_CONTEXT_ITEMS) {
-            lines.push(`... and ${active.length - MIO_CONTEXT_ITEMS} more`);
+        if (ordered.length > MIO_CONTEXT_ITEMS) {
+            lines.push(`... and ${ordered.length - MIO_CONTEXT_ITEMS} more`);
         }
         return lines.join('\n');
     }
@@ -1092,24 +1101,13 @@ function HealthPageContent({ socket, lang, canFix, showNotifications, t: transla
                                 </Button>
                                 {item.ids.length > 1 ? renderCopyIds(item.ids) : null}
                                 <Collapse in={expanded && item.ids.length > 1}>
-                                    <Box
-                                        component="ul"
-                                        sx={{
-                                            m: 0,
-                                            mt: 0.5,
-                                            pl: 2.5,
-                                            fontFamily: 'monospace',
-                                            fontSize: 12,
-                                            overflowWrap: 'anywhere',
-                                        }}
-                                    >
-                                        {item.ids.slice(0, SHOWN_IDS).map(id => (
-                                            <li key={id}>{id}</li>
-                                        ))}
-                                        {item.ids.length > SHOWN_IDS ? (
-                                            <li>{t('and %s more', String(item.ids.length - SHOWN_IDS))}</li>
-                                        ) : null}
-                                    </Box>
+                                    <IdList
+                                        ids={item.ids}
+                                        finding={item}
+                                        shown={SHOWN_IDS}
+                                        t={t}
+                                        sx={{ mt: 0.5, pl: 2.5 }}
+                                    />
                                 </Collapse>
                             </>
                         ) : null}
@@ -1958,6 +1956,32 @@ function HealthPageContent({ socket, lang, canFix, showNotifications, t: transla
                                 </Paper>
                             ) : null}
                             {renderList(shown)}
+                            {diagnostics.length ? (
+                                <>
+                                    <Button
+                                        color="inherit"
+                                        sx={{ alignSelf: 'flex-start' }}
+                                        endIcon={showDiagnostics ? <ExpandLess /> : <ExpandMore />}
+                                        onClick={() => setShowDiagnostics(!showDiagnostics)}
+                                    >
+                                        {t('Adapter diagnostics: %s', String(diagnostics.length))}
+                                    </Button>
+                                    <Collapse in={showDiagnostics}>
+                                        <Stack spacing={1.5}>
+                                            <Typography
+                                                variant="body2"
+                                                color="text.secondary"
+                                            >
+                                                {t(
+                                                    'These objects are created by the adapter: usually you do not need to do anything. Please check whether the adapter already has an issue about it, report it there if not, and wait for an update.',
+                                                )}{' '}
+                                                {t('They do not count in the score.')}
+                                            </Typography>
+                                            {renderList(diagnostics)}
+                                        </Stack>
+                                    </Collapse>
+                                </>
+                            ) : null}
                             {hidden.length ? (
                                 <>
                                     <Button

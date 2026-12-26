@@ -98,6 +98,12 @@ The icons may not be reused in other projects without the proper flaticon licens
 -->
 ### **WORK IN PROGRESS**
 - (@GermanBluefox) Overview: the js-controller update in the "System status" tile is no longer cut off
+- (@Gaspode69) Health: missing objects in the namespace of an adapter are listed apart as "Adapter diagnostics" and do not count in the score (#3854)
+- (@GermanBluefox) Health: the IDs of states without an object show when they were written last and where a kept one is named
+- (@GermanBluefox) Health: a room of the channel above a state without an object no longer keeps the state
+- (@GermanBluefox) Health: the temporary folder of the system is a kind of its own, on Windows nothing in it is chosen
+- (@GermanBluefox) Health: the question to delete in "Free up disk space" stands next to the buttons
+- (@GermanBluefox) Health: the house counts the too weak signals apart, "Load the mesh" explains what it does
 
 ### 8.4.4 (2026-12-25)
 - (@searchformyusername) Quick access: the Node.js update symbol of a host is only shown for an update within the installed major version (#3152)
