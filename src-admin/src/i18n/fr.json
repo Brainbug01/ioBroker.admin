@@ -2871,5 +2871,9 @@
     "\"Too weak\" is what the list of findings reports, when it stays so for an hour. \"Weak\" is only shown here.": "« Trop faible » est ce que signale la liste des constats lorsque cela dure une heure. « Faible » n'est affiché qu'ici.",
     "Adapter diagnostics: %s": "Diagnostic des adaptateurs : %s",
     "They do not count in the score.": "Ils ne comptent pas dans le score.",
-    "These objects are created by the adapter: usually you do not need to do anything. Please check whether the adapter already has an issue about it, report it there if not, and wait for an update.": "Ces objets sont créés par l'adaptateur : en général, vous n'avez rien à faire. Vérifiez si l'adaptateur a déjà un issue à ce sujet, sinon signalez-le là-bas, et attendez une mise à jour."
+    "These objects are created by the adapter: usually you do not need to do anything. Please check whether the adapter already has an issue about it, report it there if not, and wait for an update.": "Ces objets sont créés par l'adaptateur : en général, vous n'avez rien à faire. Vérifiez si l'adaptateur a déjà un issue à ce sujet, sinon signalez-le là-bas, et attendez une mise à jour.",
+    "Adapter is not installed": "L'adaptateur n'est pas installé",
+    "Delete settings": "Supprimer les paramètres",
+    "Keep settings": "Conserver les paramètres",
+    "Settings exist in %s objects": "Les paramètres existent dans %s objets"
 }

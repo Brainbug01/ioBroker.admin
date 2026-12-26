@@ -2871,5 +2871,9 @@
     "\"Too weak\" is what the list of findings reports, when it stays so for an hour. \"Weak\" is only shown here.": "“太弱”在持续一小时后也会出现在发现列表中。“弱”只在这里显示。",
     "Adapter diagnostics: %s": "适配器诊断：%s",
     "They do not count in the score.": "它们不计入分数。",
-    "These objects are created by the adapter: usually you do not need to do anything. Please check whether the adapter already has an issue about it, report it there if not, and wait for an update.": "这些对象由适配器创建：通常您无需执行任何操作。请检查该适配器是否已有相关 issue，如果没有，请在那里报告，并等待更新。"
+    "These objects are created by the adapter: usually you do not need to do anything. Please check whether the adapter already has an issue about it, report it there if not, and wait for an update.": "这些对象由适配器创建：通常您无需执行任何操作。请检查该适配器是否已有相关 issue，如果没有，请在那里报告，并等待更新。",
+    "Adapter is not installed": "适配器未安装",
+    "Delete settings": "删除设置",
+    "Keep settings": "保留设置",
+    "Settings exist in %s objects": "%s 个对象中存在设置"
 }
