@@ -104,6 +104,7 @@ The icons may not be reused in other projects without the proper flaticon licens
 - (@GermanBluefox) Health: the temporary folder of the system is a kind of its own, on Windows nothing in it is chosen
 - (@GermanBluefox) Health: the question to delete in "Free up disk space" stands next to the buttons
 - (@GermanBluefox) Health: the house counts the too weak signals apart, "Load the mesh" explains what it does
+- (@GermanBluefox) Health: the object IDs in the findings are links to the object browser (#3842)
 - (@Brainbug01) The page is reloaded after admin was updated from npm or a URL in the install dialog; the window with the command stayed open
 
 ### 8.4.4 (2026-12-25)
